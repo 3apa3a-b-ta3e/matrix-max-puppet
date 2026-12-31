@@ -71,6 +71,8 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		return nil, fmt.Errorf("empty message")
 	}
 
+	mc.catchUpBeforeSending(ctx, msg.Portal, chatID)
+
 	// The client message ID (cid) is echoed back in the NOTIF_MESSAGE for this message,
 	// which may arrive before SendMessage returns. Register it so the echo is ignored.
 	params.Cid = maxclient.NextCid()
@@ -80,6 +82,7 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	if err != nil {
 		return nil, err
 	}
+	mc.noteMissed(ctx, msg.Portal, chatID)
 	timestamp := time.UnixMilli(int64(sent.Time))
 	if sent.Time == 0 {
 		timestamp = time.Now()

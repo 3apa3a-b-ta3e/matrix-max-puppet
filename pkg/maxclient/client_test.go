@@ -175,7 +175,7 @@ func TestClientAPIError(t *testing.T) {
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("expected *Error, got %v", err)
 	}
-	if apiErr.Code != "login.token" || apiErr.Opcode != OpLogin || !apiErr.IsAuthError() {
+	if apiErr.Code != "login.token" || apiErr.Opcode != OpLogin || !apiErr.IsInvalidToken() {
 		t.Errorf("unexpected error: %+v", apiErr)
 	}
 }

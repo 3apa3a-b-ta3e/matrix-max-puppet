@@ -76,6 +76,9 @@ func encodeFrameRaw(cmd Command, seq int64, opcode Opcode, payload []byte) ([]by
 	return buf, nil
 }
 
+// DecodeFrame decodes a binary frame, for fake servers in other packages' tests.
+func DecodeFrame(data []byte) (*Frame, error) { return decodeFrame(data) }
+
 func decodeFrame(data []byte) (*Frame, error) {
 	if len(data) < frameHeaderSize {
 		return nil, errors.New("frame shorter than header")

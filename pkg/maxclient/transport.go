@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"golang.org/x/net/proxy"
 )
 
 // transport carries protocol frames. The web client uses a WebSocket, the
@@ -90,7 +89,11 @@ type tcpTransport struct {
 	br   *bufio.Reader
 }
 
-func dialTCP(ctx context.Context, cfg *Config) (*tcpTransport, error) {
+// dialTimeout limits connecting to the mobile endpoint, through a proxy or not, and then the TLS
+// handshake.
+var dialTimeout = 30 * time.Second
+
+func dialTCP(ctx context.Context, cfg *Config, proxyURL *url.URL) (*tcpTransport, error) {
 	addr := net.JoinHostPort(cfg.TCPHost, fmt.Sprintf("%d", cfg.TCPPort))
 
 	roots, err := x509.SystemCertPool()
@@ -99,12 +102,13 @@ func dialTCP(ctx context.Context, cfg *Config) (*tcpTransport, error) {
 	}
 	roots.AppendCertsFromPEM(russianRootCA)
 
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
 	var rawConn net.Conn
-	if cfg.Proxy != "" {
-		rawConn, err = dialViaProxy(ctx, cfg.Proxy, addr)
+	if proxyURL != nil {
+		rawConn, err = dialViaProxy(dialCtx, proxyURL, addr)
 	} else {
-		dialer := &net.Dialer{Timeout: 30 * time.Second}
-		rawConn, err = dialer.DialContext(ctx, "tcp", addr)
+		rawConn, err = (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to %s: %w", addr, err)
@@ -115,32 +119,13 @@ func dialTCP(ctx context.Context, cfg *Config) (*tcpTransport, error) {
 		RootCAs:    roots,
 		MinVersion: tls.VersionTLS12,
 	})
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = tlsConn.SetDeadline(deadline)
-	} else {
-		_ = tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
-	}
-	if err = tlsConn.HandshakeContext(ctx); err != nil {
+	tlsCtx, cancelTLS := context.WithTimeout(ctx, dialTimeout)
+	defer cancelTLS()
+	if err = tlsConn.HandshakeContext(tlsCtx); err != nil {
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("TLS handshake with %s failed: %w", addr, err)
 	}
-	_ = tlsConn.SetDeadline(time.Time{})
 	return &tcpTransport{conn: tlsConn, br: bufio.NewReaderSize(tlsConn, 64*1024)}, nil
-}
-
-func dialViaProxy(ctx context.Context, proxyURL, addr string) (net.Conn, error) {
-	u, err := url.Parse(proxyURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid proxy URL: %w", err)
-	}
-	dialer, err := proxy.FromURL(u, proxy.Direct)
-	if err != nil {
-		return nil, fmt.Errorf("unsupported proxy: %w", err)
-	}
-	if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
-		return ctxDialer.DialContext(ctx, "tcp", addr)
-	}
-	return dialer.Dial("tcp", addr)
 }
 
 func (t *tcpTransport) recv(_ context.Context) ([]byte, bool, error) {

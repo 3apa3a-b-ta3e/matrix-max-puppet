@@ -9,6 +9,7 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -19,9 +20,34 @@ import (
 	"matrix-max-puppet/pkg/maxclient"
 )
 
-const maxHistoryBatch = 100
+const (
+	maxHistoryBatch = 100
+	// initialWindow is how old messages may be to be fetched when a room is created. Older ones are
+	// left to the backfill queue.
+	initialWindow = 24 * time.Hour
+)
 
 func (mc *MaxClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+	if !params.Forward {
+		return mc.fetchMessages(ctx, params)
+	}
+	catchUps := mc.catchUps.Load() // those of this connection, also if it's lost in the meantime
+	resp, err := mc.fetchMessages(ctx, params)
+	if chatID, idErr := parsePortalID(params.Portal.ID); idErr == nil {
+		if err != nil {
+			catchUps.set(chatID, catchUpNone)
+			if params.AnchorMessage != nil {
+				mc.missed.Store(chatID, true)
+			}
+		} else {
+			catchUps.set(chatID, catchUpDone)
+			mc.missed.Delete(chatID)
+		}
+	}
+	return resp, err
+}
+
+func (mc *MaxClient) fetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	cli, err := mc.requireClient()
 	if err != nil {
 		return nil, err
@@ -36,28 +62,35 @@ func (mc *MaxClient) FetchMessages(ctx context.Context, params bridgev2.FetchMes
 	}
 	log := zerolog.Ctx(ctx).With().Int64("chat_id", chatID).Bool("forward", params.Forward).Logger()
 
-	var anchorTS int64
+	var anchorTS, anchorID int64
 	if params.AnchorMessage != nil {
 		anchorTS = params.AnchorMessage.Timestamp.UnixMilli()
+		anchorID, _ = parseMessageID(params.AnchorMessage.ID)
 	}
 	var msgs []*maxclient.Message
+	skipped := false
 	if params.Forward {
-		// Messages newer than the anchor (catching up after downtime).
-		from := anchorTS
-		if from == 0 {
-			from = time.Now().Add(-24 * time.Hour).UnixMilli()
+		// Messages newer than the anchor (catching up after downtime). bridgev2 asks only once and
+		// wants everything, up to its limit. It drops those it has already bridged itself.
+		since := anchorTS
+		if since == 0 {
+			since = time.Now().Add(-initialWindow).UnixMilli()
 		}
-		msgs, err = cli.GetHistory(ctx, chatID, from, 0, count)
+		limit := params.Count
+		if limit <= 0 {
+			limit = maxHistoryBatch
+		}
+		newest, _ := params.BundledData.(newestMessageTime)
+		msgs, skipped, err = fetchNewer(log.WithContext(ctx), cli, chatID, since, anchorID, int64(newest), limit)
 		if err != nil {
 			return nil, err
 		}
-		filtered := msgs[:0]
-		for _, msg := range msgs {
-			if int64(msg.Time) > anchorTS {
-				filtered = append(filtered, msg)
-			}
+		if skipped && params.AnchorMessage != nil {
+			log.Warn().Int("limit", limit).
+				Msg("More messages were missed than the bridge catches up on (backfill.max_catchup_messages), the older ones are skipped")
+			mc.sendNotice(log.WithContext(ctx), params.Portal, fmt.Sprintf("More messages arrived here while the bridge was "+
+				"disconnected than it catches up on. Only the newest %d follow, open MAX to read the ones before them.", len(msgs)))
 		}
-		msgs = filtered
 	} else {
 		// Messages older than the cursor/anchor (history).
 		from := time.Now().UnixMilli()
@@ -83,7 +116,7 @@ func (mc *MaxClient) FetchMessages(ctx context.Context, params bridgev2.FetchMes
 
 	resp := &bridgev2.FetchMessagesResponse{
 		Forward: params.Forward,
-		HasMore: len(msgs) > 0 && len(msgs) >= count-1,
+		HasMore: skipped || !params.Forward && len(msgs) > 0 && len(msgs) >= count-1,
 	}
 	if !params.Forward && len(msgs) > 0 {
 		resp.Cursor = networkid.PaginationCursor(strconv.FormatInt(int64(msgs[0].Time), 10))
