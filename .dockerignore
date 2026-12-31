@@ -1,0 +1,6 @@
+data
+logs
+*.db
+config.yaml
+registration.yaml
+matrix-max-puppet

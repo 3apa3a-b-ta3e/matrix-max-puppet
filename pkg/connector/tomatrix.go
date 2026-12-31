@@ -1,0 +1,518 @@
+// matrix-max-puppet - A Matrix-MAX puppeting bridge.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+package connector
+
+import (
+	"context"
+	"fmt"
+	"html"
+	"mime"
+	"net/http"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+
+	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
+
+	"matrix-max-puppet/pkg/maxclient"
+)
+
+func (mc *MaxClient) convertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg *maxclient.Message) (*bridgev2.ConvertedMessage, error) {
+	cm := &bridgev2.ConvertedMessage{}
+	text, elements, attaches := msg.Text, msg.Elements, msg.Attaches
+	var forwardHeader string
+	if msg.Link != nil && msg.Link.Message != nil {
+		switch msg.Link.Type {
+		case maxclient.LinkTypeReply:
+			if msg.Link.Message.ID != 0 {
+				cm.ReplyTo = &networkid.MessageOptionalPartID{MessageID: makeMessageID(int64(msg.Link.Message.ID))}
+			}
+		case maxclient.LinkTypeForward:
+			fwd := msg.Link.Message
+			if text == "" {
+				text, elements = fwd.Text, fwd.Elements
+			}
+			if len(attaches) == 0 {
+				attaches = fwd.Attaches
+			}
+			from := msg.Link.ChatName
+			if from == "" && fwd.Sender != 0 {
+				from = mc.userDisplayName(ctx, int64(fwd.Sender))
+			}
+			if from == "" {
+				from = "unknown"
+			}
+			forwardHeader = "Forwarded from " + from
+		}
+	}
+
+	textContent := formatToMatrix(text, elements, mc.main.Bridge.Matrix)
+	if forwardHeader != "" {
+		textContent = addForwardHeader(textContent, forwardHeader)
+	}
+
+	var mediaParts []*bridgev2.ConvertedMessagePart
+	var extraText []string
+	for i := range attaches {
+		part, extra := mc.convertAttach(ctx, portal, intent, msg, &attaches[i], text)
+		if part != nil {
+			mediaParts = append(mediaParts, part)
+		}
+		if extra != "" {
+			extraText = append(extraText, extra)
+		}
+	}
+	if len(extraText) > 0 {
+		textContent = appendText(textContent, strings.Join(extraText, "\n"))
+	}
+
+	hasText := textContent.Body != ""
+	switch {
+	case len(mediaParts) == 1 && hasText && isCaptionable(mediaParts[0]):
+		// Single attachment with text: send as a captioned media message.
+		content := mediaParts[0].Content
+		if content.FileName == "" {
+			content.FileName = content.Body
+		}
+		content.Body = textContent.Body
+		content.Format = textContent.Format
+		content.FormattedBody = textContent.FormattedBody
+		cm.Parts = mediaParts
+	default:
+		if hasText {
+			cm.Parts = append(cm.Parts, &bridgev2.ConvertedMessagePart{
+				Type:    event.EventMessage,
+				Content: textContent,
+			})
+		}
+		cm.Parts = append(cm.Parts, mediaParts...)
+	}
+	if len(cm.Parts) == 0 {
+		cm.Parts = []*bridgev2.ConvertedMessagePart{{
+			Type: event.EventMessage,
+			Content: &event.MessageEventContent{
+				MsgType: event.MsgNotice,
+				Body:    "Empty or unsupported message",
+			},
+		}}
+	}
+	for i, part := range cm.Parts {
+		if i > 0 {
+			part.ID = networkid.PartID(strconv.Itoa(i))
+		}
+	}
+	return cm, nil
+}
+
+func isCaptionable(part *bridgev2.ConvertedMessagePart) bool {
+	if part.Type != event.EventMessage || part.Content == nil {
+		return false
+	}
+	switch part.Content.MsgType {
+	case event.MsgImage, event.MsgVideo, event.MsgFile, event.MsgAudio:
+		return part.Content.URL != "" || part.Content.File != nil
+	}
+	return false
+}
+
+func (mc *MaxClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, msg *maxclient.Message) (*bridgev2.ConvertedEdit, error) {
+	converted, err := mc.convertMessage(ctx, portal, intent, msg)
+	if err != nil {
+		return nil, err
+	}
+	edit := &bridgev2.ConvertedEdit{}
+	for _, part := range converted.Parts {
+		for _, existingPart := range existing {
+			if existingPart.PartID == part.ID {
+				edit.ModifiedParts = append(edit.ModifiedParts, &bridgev2.ConvertedEditPart{
+					Part:    existingPart,
+					Type:    part.Type,
+					Content: part.Content,
+					Extra:   part.Extra,
+				})
+				break
+			}
+		}
+	}
+	if len(edit.ModifiedParts) == 0 && len(converted.Parts) > 0 && len(existing) > 0 {
+		part := converted.Parts[0]
+		edit.ModifiedParts = append(edit.ModifiedParts, &bridgev2.ConvertedEditPart{
+			Part:    existing[0],
+			Type:    part.Type,
+			Content: part.Content,
+		})
+	}
+	return edit, nil
+}
+
+func addForwardHeader(content *event.MessageEventContent, header string) *event.MessageEventContent {
+	if content.Body == "" {
+		content.Body = header
+		return content
+	}
+	formatted := content.FormattedBody
+	if formatted == "" {
+		formatted = textToHTML(content.Body)
+	}
+	content.Body = header + ":\n" + content.Body
+	content.Format = event.FormatHTML
+	content.FormattedBody = fmt.Sprintf("<p><em>%s:</em></p><blockquote>%s</blockquote>", html.EscapeString(header), formatted)
+	return content
+}
+
+func appendText(content *event.MessageEventContent, text string) *event.MessageEventContent {
+	if content.Body == "" {
+		content.Body = text
+		return content
+	}
+	if content.FormattedBody != "" {
+		content.FormattedBody += "<br>" + textToHTML(text)
+	}
+	content.Body += "\n" + text
+	return content
+}
+
+func textToHTML(text string) string {
+	return strings.ReplaceAll(html.EscapeString(text), "\n", "<br>")
+}
+
+// formatToMatrix converts MAX text with formatting elements to a Matrix message.
+// Element offsets are in UTF-16 code units.
+func formatToMatrix(text string, elements []maxclient.Element, matrix bridgev2.MatrixConnector) *event.MessageEventContent {
+	content := &event.MessageEventContent{MsgType: event.MsgText, Body: text}
+	if len(elements) == 0 || text == "" {
+		return content
+	}
+	units := utf16.Encode([]rune(text))
+	n := len(units)
+	boundaries := []int{0, n}
+	var valid []maxclient.Element
+	for _, el := range elements {
+		start, end := el.From, el.From+el.Length
+		if start < 0 || el.Length <= 0 || start >= n {
+			continue
+		}
+		end = min(end, n)
+		el.Length = end - start
+		valid = append(valid, el)
+		boundaries = append(boundaries, start, end)
+	}
+	if len(valid) == 0 {
+		return content
+	}
+	slices.Sort(boundaries)
+	boundaries = slices.Compact(boundaries)
+
+	var buf strings.Builder
+	for i := 0; i+1 < len(boundaries); i++ {
+		start, end := boundaries[i], boundaries[i+1]
+		segment := string(utf16.Decode(units[start:end]))
+		var active []maxclient.Element
+		for _, el := range valid {
+			if el.From <= start && el.From+el.Length >= end {
+				active = append(active, el)
+			}
+		}
+		inCode := slices.ContainsFunc(active, func(el maxclient.Element) bool { return el.Type == maxclient.ElementCode })
+		escaped := html.EscapeString(segment)
+		if !inCode {
+			escaped = strings.ReplaceAll(escaped, "\n", "<br>")
+		}
+		// Wrap each segment separately, which keeps the HTML valid even with overlapping ranges.
+		var open, closeTags []string
+		for _, el := range active {
+			o, c := elementTags(el, matrix)
+			if o == "" {
+				continue
+			}
+			open = append(open, o)
+			closeTags = append([]string{c}, closeTags...)
+		}
+		buf.WriteString(strings.Join(open, ""))
+		buf.WriteString(escaped)
+		buf.WriteString(strings.Join(closeTags, ""))
+	}
+	content.Format = event.FormatHTML
+	content.FormattedBody = buf.String()
+	return content
+}
+
+func elementTags(el maxclient.Element, matrix bridgev2.MatrixConnector) (string, string) {
+	switch el.Type {
+	case maxclient.ElementStrong, maxclient.ElementHeading:
+		return "<strong>", "</strong>"
+	case maxclient.ElementEmphasized:
+		return "<em>", "</em>"
+	case maxclient.ElementUnderline:
+		return "<u>", "</u>"
+	case maxclient.ElementStrikethrough:
+		return "<del>", "</del>"
+	case maxclient.ElementMonospaced:
+		return "<code>", "</code>"
+	case maxclient.ElementCode:
+		return "<pre><code>", "</code></pre>"
+	case maxclient.ElementQuote:
+		return "<blockquote>", "</blockquote>"
+	case maxclient.ElementLink:
+		if el.Attributes != nil && el.Attributes.URL != "" {
+			return fmt.Sprintf(`<a href="%s">`, html.EscapeString(el.Attributes.URL)), "</a>"
+		}
+	case maxclient.ElementUserMention:
+		if el.EntityID != 0 && matrix != nil {
+			mxid := matrix.FormatGhostMXID(makeUserID(int64(el.EntityID)))
+			return fmt.Sprintf(`<a href="%s">`, mxid.URI().MatrixToURL()), "</a>"
+		}
+	}
+	return "", ""
+}
+
+// downloadAndUpload downloads a MAX media URL and uploads it to Matrix.
+func (mc *MaxClient) downloadAndUpload(
+	ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI,
+	mediaURL, fileName, mimeType string, msgType event.MessageType,
+) (*event.MessageEventContent, error) {
+	cli, err := mc.requireClient()
+	if err != nil {
+		return nil, err
+	}
+	data, respMime, err := cli.Download(ctx, mediaURL, mc.main.mediaSizeLimit())
+	if err != nil {
+		return nil, err
+	}
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		mimeType = strings.Split(respMime, ";")[0]
+	}
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if byExt := mime.TypeByExtension(path.Ext(fileName)); byExt != "" {
+			mimeType = byExt
+		} else {
+			mimeType = http.DetectContentType(data)
+		}
+	}
+	if path.Ext(fileName) == "" {
+		if exts, _ := mime.ExtensionsByType(mimeType); len(exts) > 0 {
+			fileName += exts[0]
+		}
+	}
+	size := len(data)
+	mxc, file, err := intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
+	if err != nil {
+		return nil, fmt.Errorf("failed to upload media to Matrix: %w", err)
+	}
+	content := &event.MessageEventContent{
+		MsgType:  msgType,
+		Body:     fileName,
+		FileName: fileName,
+		Info: &event.FileInfo{
+			MimeType: mimeType,
+			Size:     size,
+		},
+	}
+	if file != nil {
+		if file.URL == "" {
+			file.URL = mxc
+		}
+		content.File = file
+	} else {
+		content.URL = mxc
+	}
+	return content, nil
+}
+
+// convertAttach converts a single attachment. It returns either a message part,
+// or a line of text that should be appended to the text part.
+func (mc *MaxClient) convertAttach(
+	ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI,
+	msg *maxclient.Message, att *maxclient.Attach, text string,
+) (*bridgev2.ConvertedMessagePart, string) {
+	log := zerolog.Ctx(ctx).With().Str("attach_type", att.Type).Logger()
+	chatID, msgID := int64(msg.ChatID), int64(msg.ID)
+	mediaPart := func(content *event.MessageEventContent, err error) (*bridgev2.ConvertedMessagePart, string) {
+		if err != nil {
+			log.Err(err).Msg("Failed to bridge MAX media")
+			return &bridgev2.ConvertedMessagePart{
+				Type: event.EventMessage,
+				Content: &event.MessageEventContent{
+					MsgType: event.MsgNotice,
+					Body:    fmt.Sprintf("Failed to bridge %s attachment: %v", strings.ToLower(att.Type), err),
+				},
+			}, ""
+		}
+		return &bridgev2.ConvertedMessagePart{Type: event.EventMessage, Content: content}, ""
+	}
+
+	switch att.Type {
+	case maxclient.AttachPhoto:
+		if att.BaseURL == "" {
+			return mediaPart(nil, fmt.Errorf("photo has no URL"))
+		}
+		content, err := mc.downloadAndUpload(ctx, portal, intent, att.BaseURL, "photo", "", event.MsgImage)
+		if content != nil {
+			content.Info.Width, content.Info.Height = att.Width, att.Height
+		}
+		return mediaPart(content, err)
+
+	case maxclient.AttachVideo:
+		cli, err := mc.requireClient()
+		if err != nil {
+			return mediaPart(nil, err)
+		}
+		videoURL, err := cli.GetVideoURL(ctx, chatID, msgID, int64(att.VideoID))
+		if err != nil {
+			return mediaPart(nil, err)
+		}
+		content, err := mc.downloadAndUpload(ctx, portal, intent, videoURL, "video.mp4", "video/mp4", event.MsgVideo)
+		if content != nil {
+			content.Info.Width, content.Info.Height = att.Width, att.Height
+		}
+		return mediaPart(content, err)
+
+	case maxclient.AttachFile:
+		cli, err := mc.requireClient()
+		if err != nil {
+			return mediaPart(nil, err)
+		}
+		fileURL, err := cli.GetFileURL(ctx, chatID, msgID, int64(att.FileID))
+		if err != nil {
+			return mediaPart(nil, err)
+		}
+		name := att.Name
+		if name == "" {
+			name = "file"
+		}
+		return mediaPart(mc.downloadAndUpload(ctx, portal, intent, fileURL, name, mime.TypeByExtension(path.Ext(name)), event.MsgFile))
+
+	case maxclient.AttachAudio:
+		if att.URL == "" {
+			return mediaPart(nil, fmt.Errorf("audio has no URL"))
+		}
+		content, err := mc.downloadAndUpload(ctx, portal, intent, att.URL, "voice", "", event.MsgAudio)
+		if content != nil {
+			// Audio attachments in MAX are voice messages.
+			content.MSC3245Voice = &event.MSC3245Voice{}
+			content.MSC1767Audio = &event.MSC1767Audio{Duration: int(att.Duration)}
+			content.Info.Duration = int(att.Duration)
+		}
+		return mediaPart(content, err)
+
+	case maxclient.AttachSticker:
+		if att.URL == "" {
+			return nil, "[sticker]"
+		}
+		content, err := mc.downloadAndUpload(ctx, portal, intent, att.URL, "sticker", "", "")
+		if err != nil {
+			return mediaPart(nil, err)
+		}
+		content.MsgType = ""
+		content.Body = "sticker"
+		content.Info.Width, content.Info.Height = att.Width, att.Height
+		return &bridgev2.ConvertedMessagePart{Type: event.EventSticker, Content: content}, ""
+
+	case maxclient.AttachContact:
+		name := strings.TrimSpace(att.FirstName + " " + att.LastName)
+		if name == "" {
+			name = att.Name
+		}
+		return nil, fmt.Sprintf("👤 Contact: %s", name)
+
+	case maxclient.AttachShare:
+		if att.URL != "" && !strings.Contains(text, att.URL) {
+			return nil, att.URL
+		}
+		return nil, ""
+
+	case maxclient.AttachLocation:
+		if att.Latitude == 0 && att.Longitude == 0 {
+			return nil, "📍 Location"
+		}
+		geo := fmt.Sprintf("geo:%f,%f", att.Latitude, att.Longitude)
+		return &bridgev2.ConvertedMessagePart{
+			Type: event.EventMessage,
+			Content: &event.MessageEventContent{
+				MsgType: event.MsgLocation,
+				Body:    fmt.Sprintf("Location: https://maps.google.com/?q=%f,%f", att.Latitude, att.Longitude),
+				GeoURI:  geo,
+			},
+		}, ""
+
+	case maxclient.AttachControl:
+		return &bridgev2.ConvertedMessagePart{
+			Type: event.EventMessage,
+			Content: &event.MessageEventContent{
+				MsgType: event.MsgNotice,
+				Body:    mc.describeControl(ctx, msg, att),
+			},
+		}, ""
+
+	case maxclient.AttachCall:
+		desc := "📞 Call"
+		if att.CallType == "VIDEO" {
+			desc = "📹 Video call"
+		}
+		switch att.HangupType {
+		case "MISSED":
+			desc += " (missed)"
+		case "REJECTED":
+			desc += " (rejected)"
+		case "CANCELED":
+			desc += " (cancelled)"
+		}
+		return &bridgev2.ConvertedMessagePart{
+			Type:    event.EventMessage,
+			Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: desc},
+		}, ""
+
+	case maxclient.AttachKeyboard:
+		// Bot keyboards can't be represented in Matrix.
+		return nil, ""
+
+	default:
+		return nil, fmt.Sprintf("[Unsupported %s attachment, open MAX to view]", strings.ToLower(att.Type))
+	}
+}
+
+func (mc *MaxClient) describeControl(ctx context.Context, msg *maxclient.Message, att *maxclient.Attach) string {
+	actor := mc.userDisplayName(ctx, int64(msg.Sender))
+	var targets []string
+	for _, id := range att.UserIDs {
+		targets = append(targets, mc.userDisplayName(ctx, int64(id)))
+	}
+	if att.UserID != 0 && len(targets) == 0 {
+		targets = append(targets, mc.userDisplayName(ctx, int64(att.UserID)))
+	}
+	who := strings.Join(targets, ", ")
+	switch strings.ToLower(att.Event) {
+	case "new":
+		if att.Title != "" {
+			return fmt.Sprintf("%s created the chat %q", actor, att.Title)
+		}
+		return actor + " created the chat"
+	case "add":
+		return fmt.Sprintf("%s added %s", actor, who)
+	case "remove":
+		return fmt.Sprintf("%s removed %s", actor, who)
+	case "leave":
+		return actor + " left the chat"
+	case "joinbylink":
+		return actor + " joined via invite link"
+	case "title":
+		return fmt.Sprintf("%s changed the chat title to %q", actor, att.Title)
+	case "icon":
+		return actor + " changed the chat photo"
+	case "pin":
+		return actor + " pinned a message"
+	default:
+		return fmt.Sprintf("%s: %s", actor, att.Event)
+	}
+}

@@ -1,0 +1,141 @@
+// matrix-max-puppet - A Matrix-MAX puppeting bridge.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+package connector
+
+import (
+	_ "embed"
+	"fmt"
+	"strings"
+	"text/template"
+	"time"
+
+	up "go.mau.fi/util/configupgrade"
+	"maunium.net/go/mautrix/bridgev2"
+
+	"matrix-max-puppet/pkg/maxclient"
+)
+
+//go:embed example-config.yaml
+var ExampleConfig string
+
+type ConnectionConfig struct {
+	WebSocketURL        string `yaml:"websocket_url"`
+	Origin              string `yaml:"origin"`
+	AppVersion          string `yaml:"app_version"`
+	UserAgent           string `yaml:"user_agent"`
+	Locale              string `yaml:"locale"`
+	Timezone            string `yaml:"timezone"`
+	Proxy               string `yaml:"proxy"`
+	PingIntervalSeconds int    `yaml:"ping_interval_seconds"`
+}
+
+type Config struct {
+	Connection          ConnectionConfig `yaml:"connection"`
+	DisplaynameTemplate string           `yaml:"displayname_template"`
+	ChatSyncLimit       int              `yaml:"chat_sync_limit"`
+	MaxMemberSync       int              `yaml:"max_member_sync"`
+	BridgeChannels      bool             `yaml:"bridge_channels"`
+	MaxMediaSize        int64            `yaml:"max_media_size"`
+
+	displaynameTemplate *template.Template `yaml:"-"`
+}
+
+var _ bridgev2.ConfigValidatingNetwork = (*MaxConnector)(nil)
+
+func (mc *MaxConnector) ValidateConfig() error {
+	var err error
+	mc.Config.displaynameTemplate, err = template.New("displayname").Parse(mc.Config.DisplaynameTemplate)
+	if err != nil {
+		return fmt.Errorf("failed to parse displayname template: %w", err)
+	}
+	if mc.Config.ChatSyncLimit < 0 {
+		mc.Config.ChatSyncLimit = 0
+	}
+	return nil
+}
+
+type displaynameParams struct {
+	FullName  string
+	FirstName string
+	LastName  string
+	Phone     string
+	ID        string
+}
+
+func (c *Config) FormatDisplayname(user *maxclient.User) string {
+	params := displaynameParams{
+		FullName:  user.FullName(),
+		FirstName: user.FirstName(),
+		LastName:  user.LastName(),
+		Phone:     user.PhoneString(),
+		ID:        user.ID.String(),
+	}
+	if c.displaynameTemplate == nil {
+		if params.FullName != "" {
+			return params.FullName
+		}
+		return params.ID
+	}
+	var buf strings.Builder
+	if err := c.displaynameTemplate.Execute(&buf, &params); err != nil {
+		return params.FullName
+	}
+	return strings.TrimSpace(buf.String())
+}
+
+func (c *Config) clientConfig(deviceID, instanceID string, mobile bool) maxclient.Config {
+	cfg := maxclient.Config{
+		WebSocketURL: c.Connection.WebSocketURL,
+		Origin:       c.Connection.Origin,
+		DeviceID:     deviceID,
+		InstanceID:   instanceID,
+		Mobile:       mobile,
+		Proxy:        c.Connection.Proxy,
+		PingInterval: time.Duration(c.Connection.PingIntervalSeconds) * time.Second,
+		UserAgent: maxclient.UserAgent{
+			Locale:          c.Connection.Locale,
+			DeviceLocale:    c.Connection.Locale,
+			HeaderUserAgent: c.Connection.UserAgent,
+			AppVersion:      c.Connection.AppVersion,
+			Timezone:        c.Connection.Timezone,
+		},
+	}
+	if mobile {
+		// The mobile transport must present an app version it has a fingerprint for.
+		cfg.UserAgent.AppVersion = maxclient.RecommendedAppVersion()
+	}
+	return cfg
+}
+
+func upgradeConfig(helper up.Helper) {
+	helper.Copy(up.Str, "connection", "websocket_url")
+	helper.Copy(up.Str, "connection", "origin")
+	helper.Copy(up.Str, "connection", "app_version")
+	helper.Copy(up.Str, "connection", "user_agent")
+	helper.Copy(up.Str, "connection", "locale")
+	helper.Copy(up.Str, "connection", "timezone")
+	helper.Copy(up.Str|up.Null, "connection", "proxy")
+	helper.Copy(up.Int, "connection", "ping_interval_seconds")
+	helper.Copy(up.Str, "displayname_template")
+	helper.Copy(up.Int, "chat_sync_limit")
+	helper.Copy(up.Int, "max_member_sync")
+	helper.Copy(up.Bool, "bridge_channels")
+	helper.Copy(up.Int, "max_media_size")
+}
+
+func (mc *MaxConnector) GetConfig() (example string, data any, upgrader up.Upgrader) {
+	return ExampleConfig, &mc.Config, &up.StructUpgrader{
+		SimpleUpgrader: up.SimpleUpgrader(upgradeConfig),
+		Blocks: [][]string{
+			{"connection"},
+			{"displayname_template"},
+			{"chat_sync_limit"},
+		},
+		Base: ExampleConfig,
+	}
+}

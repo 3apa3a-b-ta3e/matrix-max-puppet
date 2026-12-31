@@ -1,0 +1,454 @@
+// matrix-max-puppet - A Matrix-MAX puppeting bridge.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+package connector
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"time"
+
+	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
+
+	"matrix-max-puppet/pkg/maxclient"
+)
+
+// eventLoop processes server events in order, outside of the WebSocket read loop,
+// so that event handlers can make requests without deadlocking.
+func (mc *MaxClient) eventLoop(ctx context.Context, events <-chan *maxclient.Frame) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case frame := <-events:
+			mc.handleFrame(ctx, frame)
+		}
+	}
+}
+
+func (mc *MaxClient) handleFrame(ctx context.Context, frame *maxclient.Frame) {
+	defer func() {
+		if r := recover(); r != nil {
+			mc.log.Error().Any("panic", r).Int("opcode", int(frame.Opcode)).Msg("Panic while handling MAX event")
+		}
+	}()
+	log := mc.log.With().Int("opcode", int(frame.Opcode)).Logger()
+	ctx = log.WithContext(ctx)
+	var err error
+	switch frame.Opcode {
+	case maxclient.OpNotifMessage, maxclient.OpMsgEdit:
+		var msg *maxclient.Message
+		msg, err = maxclient.ParseMessageEvent(frame.Payload)
+		if err == nil {
+			mc.handleMessage(ctx, msg)
+		}
+	case maxclient.OpNotifMsgDelete:
+		var evt maxclient.MessageDeleteEvent
+		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
+			mc.handleDelete(ctx, &evt)
+		}
+	case maxclient.OpNotifTyping:
+		var evt maxclient.TypingEvent
+		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
+			mc.handleTyping(ctx, &evt)
+		}
+	case maxclient.OpNotifMark:
+		var evt maxclient.MarkEvent
+		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
+			mc.handleMark(ctx, &evt)
+		}
+	case maxclient.OpNotifReactionsChanged, maxclient.OpNotifYouReacted:
+		var evt maxclient.ReactionEvent
+		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
+			mc.handleReaction(ctx, &evt, frame.Opcode == maxclient.OpNotifYouReacted)
+		}
+	case maxclient.OpNotifChat:
+		var evt maxclient.ChatEvent
+		if err = json.Unmarshal(frame.Payload, &evt); err == nil && evt.Chat != nil {
+			mc.handleChatUpdate(ctx, evt.Chat)
+		}
+	case maxclient.OpNotifContact:
+		var evt maxclient.ContactEvent
+		if err = json.Unmarshal(frame.Payload, &evt); err == nil && evt.Contact != nil {
+			mc.handleContactUpdate(ctx, evt.Contact)
+		}
+	case maxclient.OpNotifAttach, maxclient.OpNotifPresence, maxclient.OpNotifConfig:
+		// Upload notifications are handled inside maxclient, presence is not bridged.
+	default:
+		log.Trace().RawJSON("payload", frame.Payload).Msg("Unhandled MAX event")
+	}
+	if err != nil {
+		log.Warn().Err(err).RawJSON("payload", frame.Payload).Msg("Failed to parse MAX event")
+	}
+}
+
+// chatTypeFor returns the type of the given chat, fetching it if it's not cached.
+func (mc *MaxClient) chatTypeFor(ctx context.Context, chatID int64) (string, bool) {
+	chat, err := mc.getChat(ctx, chatID)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Int64("chat_id", chatID).Msg("Failed to get chat info")
+		return "", false
+	}
+	return chat.Type, true
+}
+
+func (mc *MaxClient) portalKeyFor(ctx context.Context, chatID int64) (networkid.PortalKey, string, bool) {
+	chatType, ok := mc.chatTypeFor(ctx, chatID)
+	if !ok {
+		return networkid.PortalKey{}, "", false
+	}
+	return mc.makePortalKey(chatID, chatType), chatType, true
+}
+
+func (mc *MaxClient) handleMessage(ctx context.Context, msg *maxclient.Message) {
+	if msg == nil || msg.ChatID == 0 || msg.ID == 0 {
+		return
+	}
+	chatID := int64(msg.ChatID)
+	portalKey, chatType, ok := mc.portalKeyFor(ctx, chatID)
+	if !ok {
+		return
+	}
+	if chatType == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
+		return
+	}
+	senderID := int64(msg.Sender)
+	if senderID == 0 {
+		// Channel posts may not have a sender, attribute them to the channel owner.
+		if chat := mc.cachedChat(chatID); chat != nil {
+			senderID = int64(chat.Owner)
+		}
+	}
+	meta := simplevent.EventMeta{
+		PortalKey:    portalKey,
+		Sender:       mc.makeSender(senderID),
+		CreatePortal: true,
+		Timestamp:    time.UnixMilli(int64(msg.Time)),
+		LogContext: func(c zerolog.Context) zerolog.Context {
+			return c.Int64("chat_id", chatID).Int64("message_id", int64(msg.ID)).Int64("sender_id", senderID)
+		},
+	}
+	msgID := makeMessageID(int64(msg.ID))
+	switch msg.Status {
+	case maxclient.MessageStatusRemoved:
+		meta.Type = bridgev2.RemoteEventMessageRemove
+		meta.CreatePortal = false
+		mc.userLogin.QueueRemoteEvent(&simplevent.MessageRemove{
+			EventMeta:     meta,
+			TargetMessage: msgID,
+		})
+	case maxclient.MessageStatusEdited:
+		if senderID == mc.selfID && mc.isEditEcho(int64(msg.ID)) {
+			return
+		}
+		meta.Type = bridgev2.RemoteEventEdit
+		meta.CreatePortal = false
+		mc.userLogin.QueueRemoteEvent(&simplevent.Message[*maxclient.Message]{
+			EventMeta:       meta,
+			Data:            msg,
+			ID:              msgID,
+			TargetMessage:   msgID,
+			ConvertEditFunc: mc.convertEdit,
+		})
+	default:
+		meta.Type = bridgev2.RemoteEventMessage
+		evt := &simplevent.Message[*maxclient.Message]{
+			EventMeta:          meta,
+			Data:               msg,
+			ID:                 msgID,
+			ConvertMessageFunc: mc.convertMessage,
+			HandleExistingFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data *maxclient.Message) (bridgev2.UpsertResult, error) {
+				// The message was already bridged (e.g. the echo of a message sent from Matrix).
+				return bridgev2.UpsertResult{}, nil
+			},
+		}
+		if senderID == mc.selfID && msg.Cid != 0 {
+			evt.TransactionID = networkid.TransactionID(strconv.FormatInt(int64(msg.Cid), 10))
+		}
+		mc.userLogin.QueueRemoteEvent(evt)
+		mc.ensureSubscribed(ctx, chatID)
+		if hasControlAttach(msg) {
+			// Membership, title or avatar changed: resync the chat info.
+			go mc.resyncChat(ctx, chatID)
+		}
+	}
+}
+
+func hasControlAttach(msg *maxclient.Message) bool {
+	for _, att := range msg.Attaches {
+		if att.Type == maxclient.AttachControl {
+			return true
+		}
+	}
+	return false
+}
+
+func (mc *MaxClient) resyncChat(ctx context.Context, chatID int64) {
+	cli, err := mc.requireClient()
+	if err != nil {
+		return
+	}
+	chat, err := cli.GetChat(ctx, chatID)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Int64("chat_id", chatID).Msg("Failed to resync chat")
+		return
+	}
+	mc.cacheChat(chat)
+	mc.queueChatResync(chat, false)
+}
+
+func (mc *MaxClient) handleDelete(ctx context.Context, evt *maxclient.MessageDeleteEvent) {
+	portalKey, _, ok := mc.portalKeyFor(ctx, int64(evt.ChatID))
+	if !ok {
+		return
+	}
+	for _, id := range evt.MessageIDs {
+		mc.userLogin.QueueRemoteEvent(&simplevent.MessageRemove{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventMessageRemove,
+				PortalKey: portalKey,
+				// The deleter isn't included in the event. With an empty sender, bridgev2
+				// redacts the message as its original author.
+			},
+			TargetMessage: makeMessageID(int64(id)),
+		})
+	}
+}
+
+func (mc *MaxClient) handleTyping(ctx context.Context, evt *maxclient.TypingEvent) {
+	if int64(evt.UserID) == mc.selfID {
+		return
+	}
+	portalKey, _, ok := mc.portalKeyFor(ctx, int64(evt.ChatID))
+	if !ok {
+		return
+	}
+	mc.userLogin.QueueRemoteEvent(&simplevent.Typing{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventTyping,
+			PortalKey: portalKey,
+			Sender:    mc.makeSender(int64(evt.UserID)),
+		},
+		Timeout: 6 * time.Second,
+	})
+}
+
+func (mc *MaxClient) handleMark(ctx context.Context, evt *maxclient.MarkEvent) {
+	if evt.SetAsUnread || evt.Mark == 0 {
+		return
+	}
+	userID := int64(evt.UserID)
+	if userID == 0 {
+		userID = mc.selfID
+	}
+	portalKey, _, ok := mc.portalKeyFor(ctx, int64(evt.ChatID))
+	if !ok {
+		return
+	}
+	mc.userLogin.QueueRemoteEvent(&simplevent.Receipt{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventReadReceipt,
+			PortalKey: portalKey,
+			Sender:    mc.makeSender(userID),
+		},
+		ReadUpTo: time.UnixMilli(int64(evt.Mark)),
+	})
+}
+
+// reactionUpdate describes what is known about the reactions on a message.
+type reactionUpdate struct {
+	chatID, msgID int64
+	// counters are the aggregate reaction counts, if countersKnown.
+	counters      []maxclient.ReactionCounter
+	countersKnown bool
+	// ownReaction is our own reaction ("" for none), if ownKnown.
+	ownReaction string
+	ownKnown    bool
+	source      string
+}
+
+// handleReaction handles NOTIF_MSG_REACTIONS_CHANGED and NOTIF_MSG_YOU_REACTED.
+func (mc *MaxClient) handleReaction(ctx context.Context, evt *maxclient.ReactionEvent, isOwn bool) {
+	evt.Normalize()
+	upd := &reactionUpdate{
+		chatID:        int64(evt.ChatID),
+		msgID:         int64(evt.MessageID),
+		counters:      evt.Counters,
+		countersKnown: true,
+		source:        "reactions_changed",
+	}
+	if isOwn {
+		upd.source = "you_reacted"
+		if evt.ReactionInfo != nil {
+			upd.ownReaction = evt.ReactionInfo.YourReaction
+			upd.ownKnown = true
+		}
+	}
+	mc.syncReactions(ctx, upd)
+}
+
+// syncReactions syncs the reactions on a message to Matrix. Pushes only carry
+// counters (and our own reaction), so the per-user list is fetched.
+func (mc *MaxClient) syncReactions(ctx context.Context, upd *reactionUpdate) {
+	chatID, msgID := upd.chatID, upd.msgID
+	if chatID == 0 || msgID == 0 {
+		return
+	}
+	chat, _ := mc.getChat(ctx, chatID)
+	chatType := ""
+	if chat != nil {
+		chatType = chat.Type
+	}
+	if chatType == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
+		return
+	}
+	portalKey := mc.makePortalKey(chatID, chatType)
+	log := zerolog.Ctx(ctx).With().
+		Int64("chat_id", chatID).Int64("message_id", msgID).Str("source", upd.source).Logger()
+
+	cli, err := mc.requireClient()
+	if err != nil {
+		log.Debug().Err(err).Msg("Not connected, can't sync MAX reactions")
+		return
+	}
+	self := mc.makeSender(mc.selfID)
+	data := &bridgev2.ReactionSyncData{
+		Users:       make(map[networkid.UserID]*bridgev2.ReactionSyncUser),
+		HasAllUsers: true,
+	}
+	addReaction := func(sender bridgev2.EventSender, emoji string) {
+		data.Users[sender.Sender] = &bridgev2.ReactionSyncUser{
+			Reactions:       []*bridgev2.BackfillReaction{{Sender: sender, Emoji: emoji}},
+			HasAllReactions: true,
+		}
+	}
+
+	// Preferred: the authoritative per-user list.
+	reactions, _, listErr := cli.GetReactions(ctx, chatID, msgID, maxReactionFetch)
+	if listErr == nil && len(reactions) == 0 && !upd.countersKnown {
+		// Nothing listed and no counters: ask for the counters, to tell "no reactions"
+		// from "the list isn't available here".
+		info, cerr := cli.GetReactionCounters(ctx, chatID, msgID)
+		if cerr != nil {
+			log.Debug().Err(cerr).Msg("Failed to get MAX reaction counters")
+			return
+		}
+		upd.counters, upd.countersKnown = info.Counters, true
+		if info.YourReaction != "" && !upd.ownKnown {
+			upd.ownReaction, upd.ownKnown = info.YourReaction, true
+		}
+	}
+	switch {
+	case listErr == nil && len(reactions) > 0:
+		for _, r := range reactions {
+			addReaction(mc.makeSender(int64(r.UserID)), r.Reaction)
+		}
+		data.HasAllUsers = len(reactions) < maxReactionFetch
+		log.Debug().Int("reactors", len(reactions)).Msg("Synced MAX reactions from detailed list")
+
+	case upd.countersKnown && len(upd.counters) == 0:
+		// Every reaction was removed: an empty authoritative sync clears them.
+		log.Debug().Msg("All MAX reactions removed")
+
+	case !upd.countersKnown:
+		// The list request failed and nothing else is known.
+		log.Debug().Err(listErr).Msg("Could not list MAX reactions")
+		return
+
+	case chatType == maxclient.ChatTypeDialog && chat != nil:
+		// In a DM only two people can react, so counters can be attributed without
+		// the per-user list.
+		peer := mc.makeSender(mc.dialogPeer(chat))
+		if upd.ownKnown && upd.ownReaction != "" {
+			addReaction(self, upd.ownReaction)
+		} else if !upd.ownKnown {
+			// Our own reaction isn't known; keep whatever we had.
+			data.HasAllUsers = false
+		}
+		for _, c := range upd.counters {
+			// A counter of 2 means both reacted with the same emoji.
+			if c.Reaction != upd.ownReaction || c.Count > 1 {
+				addReaction(peer, c.Reaction)
+			}
+		}
+		log.Debug().Err(listErr).Msg("Inferred MAX reactions from DM counters")
+
+	default:
+		// Group chat without a usable per-user list: only our own reaction can be
+		// attributed, leave the others untouched rather than wiping them.
+		data.HasAllUsers = false
+		log.Debug().Err(listErr).Msg("Could not list MAX reactors, syncing own reaction only")
+	}
+
+	// Our own reaction, when known, is authoritative regardless.
+	if upd.ownKnown {
+		own := &bridgev2.ReactionSyncUser{HasAllReactions: true}
+		if upd.ownReaction != "" {
+			own.Reactions = []*bridgev2.BackfillReaction{{Sender: self, Emoji: upd.ownReaction}}
+		}
+		data.Users[self.Sender] = own
+	}
+
+	mc.userLogin.QueueRemoteEvent(&simplevent.ReactionSync{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventReactionSync,
+			PortalKey: portalKey,
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Int64("chat_id", chatID).Int64("message_id", msgID)
+			},
+		},
+		TargetMessage: makeMessageID(msgID),
+		Reactions:     data,
+	})
+}
+
+const maxReactionFetch = 100
+
+func (mc *MaxClient) handleChatUpdate(ctx context.Context, chat *maxclient.Chat) {
+	prev := mc.cachedChat(int64(chat.ID))
+	existed := prev != nil
+	mc.cacheChat(chat)
+	if chat.Type == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
+		return
+	}
+	// Create a portal if this is a chat we were just added to.
+	mc.queueChatResync(chat, !existed)
+	mc.ensureSubscribed(ctx, int64(chat.ID))
+
+	// MAX updates the chat's last reaction (and pushes the chat) when someone
+	// reacts, even when it sends no reaction notification. The fields are sticky,
+	// so only a change means a new reaction.
+	if chat.LastReactedMessageID != 0 && chat.LastReaction != "" &&
+		(prev == nil || prev.LastReactedMessageID != chat.LastReactedMessageID || prev.LastReaction != chat.LastReaction) {
+		mc.syncReactions(ctx, &reactionUpdate{
+			chatID: int64(chat.ID),
+			msgID:  int64(chat.LastReactedMessageID),
+			source: "chat_update",
+		})
+	}
+}
+
+func (mc *MaxClient) chatTypeCached(chatID int64) (string, bool) {
+	if chat := mc.cachedChat(chatID); chat != nil {
+		return chat.Type, true
+	}
+	return "", false
+}
+
+func (mc *MaxClient) handleContactUpdate(ctx context.Context, user *maxclient.User) {
+	mc.cacheUser(user)
+	ghost, err := mc.main.Bridge.GetExistingGhostByID(ctx, makeUserID(int64(user.ID)))
+	if err != nil || ghost == nil {
+		return
+	}
+	ghost.UpdateInfo(ctx, mc.userToInfo(user))
+}

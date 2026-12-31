@@ -1,0 +1,37 @@
+# MAX connection settings. The bridge connects the same way as the MAX web
+# client (web.max.ru), using your own user account. No bot token or business
+# verification is needed.
+connection:
+    # WebSocket endpoint of the MAX web API.
+    # Alternative used by older clients: wss://ws-api.oneme.ru/websocket
+    websocket_url: wss://api.oneme.ru/websocket
+    # Origin header sent when connecting.
+    origin: https://web.max.ru
+    # Web client version reported to MAX. If logins start failing, try
+    # updating this to the version currently used by web.max.ru.
+    app_version: 26.11.11
+    # Browser user agent reported to MAX.
+    user_agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36
+    # Locale and timezone reported to MAX.
+    locale: ru
+    timezone: Europe/Moscow
+    # Optional HTTP(S)/SOCKS5 proxy URL, e.g. socks5://user:pass@host:1080
+    proxy:
+    # Interval between keepalive pings in seconds.
+    ping_interval_seconds: 30
+
+# Displayname template for MAX users.
+# Available variables: .FullName, .FirstName, .LastName, .Phone, .ID
+displayname_template: "{{or .FullName .Phone .ID}}"
+
+# How many chats to fetch and sync when connecting.
+# The login response contains the most recent 40 chats, more are fetched page by page.
+chat_sync_limit: 100
+# Maximum number of members to sync for group chats.
+# Members are also added lazily when they send messages.
+max_member_sync: 500
+# Should channels (one-way broadcast chats) be bridged?
+bridge_channels: true
+# Maximum size of media to bridge in either direction, in bytes. 0 = use the
+# homeserver's media size limit.
+max_media_size: 0

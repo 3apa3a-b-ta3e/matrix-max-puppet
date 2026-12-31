@@ -1,0 +1,506 @@
+// matrix-max-puppet - A Matrix-MAX puppeting bridge.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+package connector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
+	"maunium.net/go/mautrix/bridgev2/status"
+
+	"matrix-max-puppet/pkg/maxclient"
+)
+
+const (
+	StateCodeConnectFailed status.BridgeStateErrorCode = "max-connect-failed"
+	StateCodeLoggedOut     status.BridgeStateErrorCode = "max-logged-out"
+	StateCodeNotLoggedIn   status.BridgeStateErrorCode = "max-not-logged-in"
+)
+
+func init() {
+	status.BridgeStateHumanErrors.Update(status.BridgeStateErrorMap{
+		StateCodeConnectFailed: "Failed to connect to MAX",
+		StateCodeLoggedOut:     "Logged out from MAX, please log in again",
+		StateCodeNotLoggedIn:   "Not logged in to MAX",
+	})
+}
+
+// MaxClient is the per-login NetworkAPI implementation.
+type MaxClient struct {
+	main      *MaxConnector
+	userLogin *bridgev2.UserLogin
+	log       zerolog.Logger
+	selfID    int64
+
+	clientLock sync.RWMutex
+	client     *maxclient.Client
+
+	stopLock sync.Mutex
+	stop     context.CancelFunc
+	loggedIn atomic.Bool
+
+	events chan *maxclient.Frame
+
+	chatCache     map[int64]*maxclient.Chat
+	chatCacheLock sync.RWMutex
+	userCache     map[int64]*maxclient.User
+	userCacheLock sync.RWMutex
+
+	// subscribed contains the chats subscribed to on the current connection.
+	subscribed     map[int64]bool
+	subscribedLock sync.Mutex
+
+	// recentEdits contains message IDs edited from Matrix, to ignore their echoes.
+	recentEdits sync.Map // int64 -> time.Time
+}
+
+const editEchoWindow = time.Minute
+
+func (mc *MaxClient) markEditedFromMatrix(msgID int64) {
+	mc.recentEdits.Store(msgID, time.Now())
+}
+
+// isEditEcho returns true if the edit was recently made from Matrix.
+func (mc *MaxClient) isEditEcho(msgID int64) bool {
+	val, ok := mc.recentEdits.LoadAndDelete(msgID)
+	return ok && time.Since(val.(time.Time)) < editEchoWindow
+}
+
+var (
+	_ bridgev2.NetworkAPI                    = (*MaxClient)(nil)
+	_ bridgev2.NetworkAPIWithUserID          = (*MaxClient)(nil)
+	_ bridgev2.EditHandlingNetworkAPI        = (*MaxClient)(nil)
+	_ bridgev2.RedactionHandlingNetworkAPI   = (*MaxClient)(nil)
+	_ bridgev2.ReactionHandlingNetworkAPI    = (*MaxClient)(nil)
+	_ bridgev2.ReadReceiptHandlingNetworkAPI = (*MaxClient)(nil)
+	_ bridgev2.TypingHandlingNetworkAPI      = (*MaxClient)(nil)
+	_ bridgev2.BackfillingNetworkAPI         = (*MaxClient)(nil)
+	_ bridgev2.IdentifierResolvingNetworkAPI = (*MaxClient)(nil)
+	_ bridgev2.GhostDMCreatingNetworkAPI     = (*MaxClient)(nil)
+	_ bridgev2.ContactListingNetworkAPI      = (*MaxClient)(nil)
+)
+
+func newMaxClient(main *MaxConnector, login *bridgev2.UserLogin) *MaxClient {
+	selfID, _ := strconv.ParseInt(string(login.ID), 10, 64)
+	return &MaxClient{
+		main:      main,
+		userLogin: login,
+		log:       login.Log.With().Str("component", "max client").Logger(),
+		selfID:    selfID,
+		chatCache: make(map[int64]*maxclient.Chat),
+		userCache: make(map[int64]*maxclient.User),
+	}
+}
+
+func (mc *MaxClient) meta() *UserLoginMetadata {
+	return mc.userLogin.Metadata.(*UserLoginMetadata)
+}
+
+func (mc *MaxClient) getClient() *maxclient.Client {
+	mc.clientLock.RLock()
+	defer mc.clientLock.RUnlock()
+	return mc.client
+}
+
+var errNotConnected = errors.New("not connected to MAX")
+
+// requireClient returns the active client or an error if the bridge isn't connected.
+func (mc *MaxClient) requireClient() (*maxclient.Client, error) {
+	cli := mc.getClient()
+	if cli == nil || !mc.loggedIn.Load() {
+		return nil, errNotConnected
+	}
+	return cli, nil
+}
+
+func (mc *MaxClient) GetUserID() networkid.UserID {
+	return makeUserID(mc.selfID)
+}
+
+func (mc *MaxClient) IsThisUser(_ context.Context, userID networkid.UserID) bool {
+	return userID == makeUserID(mc.selfID)
+}
+
+func (mc *MaxClient) IsLoggedIn() bool {
+	return mc.meta().Token != ""
+}
+
+func (mc *MaxClient) Connect(ctx context.Context) {
+	if mc.meta().Token == "" {
+		mc.userLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateBadCredentials,
+			Error:      StateCodeNotLoggedIn,
+		})
+		return
+	}
+	mc.stopLock.Lock()
+	if mc.stop != nil {
+		mc.stop()
+	}
+	runCtx, cancel := context.WithCancel(mc.log.WithContext(mc.main.Bridge.BackgroundCtx))
+	mc.stop = cancel
+	mc.stopLock.Unlock()
+
+	mc.events = make(chan *maxclient.Frame, 2048)
+	go mc.eventLoop(runCtx, mc.events)
+	go mc.runLoop(runCtx)
+}
+
+func (mc *MaxClient) Disconnect() {
+	mc.stopLock.Lock()
+	if mc.stop != nil {
+		mc.stop()
+		mc.stop = nil
+	}
+	mc.stopLock.Unlock()
+	mc.clientLock.Lock()
+	if mc.client != nil {
+		mc.client.Close()
+		mc.client = nil
+	}
+	mc.clientLock.Unlock()
+	mc.loggedIn.Store(false)
+}
+
+func (mc *MaxClient) LogoutRemote(ctx context.Context) {
+	if cli := mc.getClient(); cli != nil && mc.loggedIn.Load() {
+		if err := cli.Logout(ctx); err != nil {
+			mc.log.Warn().Err(err).Msg("Failed to log out from MAX")
+		}
+	}
+	mc.Disconnect()
+	meta := mc.meta()
+	meta.Token = ""
+	meta.ChatsSync = 0
+}
+
+// runLoop keeps the connection alive, reconnecting with exponential backoff.
+func (mc *MaxClient) runLoop(ctx context.Context) {
+	backoff := 2 * time.Second
+	for {
+		started := time.Now()
+		err := mc.connectOnce(ctx)
+		mc.loggedIn.Store(false)
+		mc.clientLock.Lock()
+		mc.client = nil
+		mc.clientLock.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		var apiErr *maxclient.Error
+		if errors.As(err, &apiErr) && apiErr.Opcode == maxclient.OpLogin && apiErr.IsAuthError() {
+			mc.log.Err(err).Msg("MAX rejected the session token")
+			mc.userLogin.BridgeState.Send(status.BridgeState{
+				StateEvent: status.StateBadCredentials,
+				Error:      StateCodeLoggedOut,
+				Message:    apiErr.Error(),
+			})
+			return
+		}
+		if time.Since(started) > 2*time.Minute {
+			backoff = 2 * time.Second
+		}
+		mc.log.Warn().Err(err).Dur("retry_in", backoff).Msg("Disconnected from MAX")
+		mc.userLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateTransientDisconnect,
+			Error:      StateCodeConnectFailed,
+			Message:    fmt.Sprintf("%v", err),
+		})
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return
+		}
+		backoff = min(backoff*2, 5*time.Minute)
+	}
+}
+
+func (mc *MaxClient) connectOnce(ctx context.Context) error {
+	mc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
+	meta := mc.meta()
+	cli := maxclient.New(mc.main.Config.clientConfig(meta.DeviceID, meta.InstanceID, meta.Mobile), mc.log.With().Str("component", "max transport").Logger())
+	events := mc.events
+	cli.SetEventHandler(func(frame *maxclient.Frame) {
+		select {
+		case events <- frame:
+		default:
+			mc.log.Error().Int("opcode", int(frame.Opcode)).Msg("Event buffer full, dropping event")
+		}
+	})
+	if err := cli.Connect(ctx); err != nil {
+		return err
+	}
+	defer cli.Close()
+	if err := cli.Handshake(ctx); err != nil {
+		return fmt.Errorf("handshake failed: %w", err)
+	}
+	resp, err := cli.Login(ctx, meta.Token, maxclient.SyncState{}, 40)
+	if err != nil {
+		return err
+	}
+	if int64(resp.Profile.Contact.ID) != mc.selfID {
+		return fmt.Errorf("logged in as unexpected user %d", resp.Profile.Contact.ID)
+	}
+	mc.subscribedLock.Lock()
+	mc.subscribed = make(map[int64]bool)
+	mc.subscribedLock.Unlock()
+	mc.clientLock.Lock()
+	mc.client = cli
+	mc.clientLock.Unlock()
+	mc.loggedIn.Store(true)
+
+	self := resp.Profile.Contact
+	mc.cacheUser(&self)
+	for _, contact := range resp.Contacts {
+		mc.cacheUser(contact)
+	}
+	mc.updateRemoteProfile(ctx, &self)
+	needSave := false
+	// MAX may rotate the session token on login; the old one may stop working.
+	if resp.Token != "" && resp.Token != meta.Token {
+		mc.log.Info().Msg("MAX issued a new session token, saving it")
+		meta.Token = resp.Token
+		needSave = true
+	}
+	if resp.Time != 0 {
+		meta.ChatsSync = int64(resp.Time)
+		needSave = true
+	}
+	if needSave {
+		if err = mc.userLogin.Save(ctx); err != nil {
+			mc.log.Warn().Err(err).Msg("Failed to save user login")
+		}
+	}
+	mc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+	mc.log.Info().Int("chats", len(resp.Chats)).Msg("Connected to MAX")
+
+	go mc.syncChats(ctx, cli, resp.Chats)
+
+	select {
+	case <-cli.Done():
+		return cli.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (mc *MaxClient) updateRemoteProfile(ctx context.Context, self *maxclient.User) {
+	name := self.FullName()
+	phone := self.PhoneString()
+	changed := mc.userLogin.RemoteName != name ||
+		mc.userLogin.RemoteProfile.Name != name ||
+		mc.userLogin.RemoteProfile.Phone != phone
+	if !changed {
+		return
+	}
+	mc.userLogin.RemoteName = name
+	mc.userLogin.RemoteProfile.Name = name
+	mc.userLogin.RemoteProfile.Phone = phone
+	if err := mc.userLogin.Save(ctx); err != nil {
+		mc.log.Warn().Err(err).Msg("Failed to save remote profile")
+	}
+}
+
+// syncChats creates or updates portals for the most recent chats.
+func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initial []*maxclient.Chat) {
+	limit := mc.main.Config.ChatSyncLimit
+	known := make(map[int64]bool, len(initial))
+	chats := make([]*maxclient.Chat, 0, len(initial))
+	for _, chat := range initial {
+		if chat != nil && !known[int64(chat.ID)] {
+			known[int64(chat.ID)] = true
+			chats = append(chats, chat)
+		}
+	}
+	// Page backwards through the chat list until the limit is reached.
+	for len(chats) < limit {
+		marker := int64(0)
+		for _, chat := range chats {
+			if t := int64(chat.LastEventTime); t > 0 && (marker == 0 || t < marker) {
+				marker = t
+			}
+		}
+		if marker == 0 {
+			break
+		}
+		more, err := cli.ListChats(ctx, marker)
+		if err != nil {
+			mc.log.Warn().Err(err).Msg("Failed to fetch more chats")
+			break
+		}
+		added := 0
+		for _, chat := range more {
+			if chat != nil && !known[int64(chat.ID)] {
+				known[int64(chat.ID)] = true
+				chats = append(chats, chat)
+				added++
+			}
+		}
+		if added == 0 {
+			break
+		}
+	}
+	if limit > 0 && len(chats) > limit {
+		chats = chats[:limit]
+	}
+	for _, chat := range chats {
+		if ctx.Err() != nil {
+			return
+		}
+		mc.cacheChat(chat)
+		if chat.Type == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
+			continue
+		}
+		mc.queueChatResync(chat, true)
+	}
+	for _, chat := range chats {
+		if ctx.Err() != nil || mc.getClient() != cli {
+			return
+		}
+		if chat.Type == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
+			continue
+		}
+		mc.ensureSubscribed(ctx, int64(chat.ID))
+		time.Sleep(subscribeInterval)
+	}
+}
+
+// subscribeInterval spaces out the subscriptions made on connect.
+const subscribeInterval = 50 * time.Millisecond
+
+// ensureSubscribed subscribes to live updates of a chat, once per connection.
+// MAX only pushes reaction changes for chats the client is subscribed to (as
+// clients do for the chat that's open).
+func (mc *MaxClient) ensureSubscribed(ctx context.Context, chatID int64) {
+	cli := mc.getClient()
+	if cli == nil || chatID == 0 {
+		return
+	}
+	mc.subscribedLock.Lock()
+	if mc.subscribed == nil || mc.subscribed[chatID] {
+		mc.subscribedLock.Unlock()
+		return
+	}
+	mc.subscribed[chatID] = true
+	mc.subscribedLock.Unlock()
+	if err := cli.SubscribeChat(ctx, chatID, true); err != nil {
+		mc.log.Warn().Err(err).Int64("chat_id", chatID).Msg("Failed to subscribe to MAX chat")
+		mc.subscribedLock.Lock()
+		delete(mc.subscribed, chatID)
+		mc.subscribedLock.Unlock()
+	}
+}
+
+func (mc *MaxClient) queueChatResync(chat *maxclient.Chat, createPortal bool) {
+	chatCopy := chat
+	mc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{
+			Type:         bridgev2.RemoteEventChatResync,
+			PortalKey:    mc.makePortalKey(int64(chat.ID), chat.Type),
+			CreatePortal: createPortal,
+			Timestamp:    time.UnixMilli(int64(chat.LastEventTime)),
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Int64("chat_id", int64(chatCopy.ID)).Str("chat_type", chatCopy.Type)
+			},
+		},
+		GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+			return mc.chatToInfo(ctx, chatCopy), nil
+		},
+		LatestMessageTS: time.UnixMilli(int64(chat.LastEventTime)),
+	})
+}
+
+func (mc *MaxClient) makePortalKey(chatID int64, chatType string) networkid.PortalKey {
+	key := networkid.PortalKey{ID: makePortalID(chatID)}
+	if chatType == maxclient.ChatTypeDialog || mc.main.Bridge.Config.SplitPortals {
+		key.Receiver = mc.userLogin.ID
+	}
+	return key
+}
+
+func (mc *MaxClient) makeSender(userID int64) bridgev2.EventSender {
+	sender := bridgev2.EventSender{Sender: makeUserID(userID)}
+	if userID == mc.selfID {
+		sender.IsFromMe = true
+		sender.SenderLogin = mc.userLogin.ID
+	}
+	return sender
+}
+
+func (mc *MaxClient) cacheChat(chat *maxclient.Chat) {
+	if chat == nil || chat.ID == 0 {
+		return
+	}
+	mc.chatCacheLock.Lock()
+	mc.chatCache[int64(chat.ID)] = chat
+	mc.chatCacheLock.Unlock()
+}
+
+func (mc *MaxClient) cachedChat(chatID int64) *maxclient.Chat {
+	mc.chatCacheLock.RLock()
+	defer mc.chatCacheLock.RUnlock()
+	return mc.chatCache[chatID]
+}
+
+// getChat returns a chat from the cache, fetching it from MAX if necessary.
+func (mc *MaxClient) getChat(ctx context.Context, chatID int64) (*maxclient.Chat, error) {
+	if chat := mc.cachedChat(chatID); chat != nil {
+		return chat, nil
+	}
+	cli, err := mc.requireClient()
+	if err != nil {
+		return nil, err
+	}
+	chat, err := cli.GetChat(ctx, chatID)
+	if err != nil {
+		return nil, err
+	}
+	mc.cacheChat(chat)
+	return chat, nil
+}
+
+func (mc *MaxClient) cacheUser(user *maxclient.User) {
+	if user == nil || user.ID == 0 {
+		return
+	}
+	mc.userCacheLock.Lock()
+	mc.userCache[int64(user.ID)] = user
+	mc.userCacheLock.Unlock()
+}
+
+func (mc *MaxClient) cachedUser(userID int64) *maxclient.User {
+	mc.userCacheLock.RLock()
+	defer mc.userCacheLock.RUnlock()
+	return mc.userCache[userID]
+}
+
+// getUser returns a user from the cache, fetching it from MAX if necessary.
+func (mc *MaxClient) getUser(ctx context.Context, userID int64) (*maxclient.User, error) {
+	if user := mc.cachedUser(userID); user != nil {
+		return user, nil
+	}
+	cli, err := mc.requireClient()
+	if err != nil {
+		return nil, err
+	}
+	user, err := cli.GetContact(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	mc.cacheUser(user)
+	return user, nil
+}

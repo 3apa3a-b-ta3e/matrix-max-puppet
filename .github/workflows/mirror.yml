@@ -1,0 +1,38 @@
+name: Mirror bridge images to GHCR
+
+# Copies images (all architectures, same digests) to ghcr.io/<owner>/<name>, for hosts that
+# can't pull reliably from the original registry.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "Space-separated source images (registry/repo:tag), e.g. dock.mau.dev/mautrix/telegram:v0.2611.0"
+        required: true
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Copy
+        env:
+          IMAGES: ${{ inputs.images }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          for src in $IMAGES; do
+            path=${src#*/}            # mautrix/telegram:v0.2611.0
+            name=${path%%:*}; tag=${path##*:}
+            dst="ghcr.io/${OWNER}/${name//\//-}:${tag}"   # ghcr.io/owner/mautrix-telegram:v0.2611.0
+            docker buildx imagetools create --tag "$dst" "$src"
+            digest=$(docker buildx imagetools inspect "$dst" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            echo "$src -> $dst@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

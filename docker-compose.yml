@@ -1,0 +1,14 @@
+# Example: run the bridge next to an existing homeserver.
+# On first start the container writes /data/config.yaml and exits; edit it,
+# start again to get /data/registration.yaml, register it with your homeserver,
+# then start the container a third time.
+services:
+  matrix-max-puppet:
+    build: .
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    # The appservice listener (appservice.port in config.yaml, default 29340)
+    # must be reachable from the homeserver.
+    ports:
+      - "127.0.0.1:29340:29340"

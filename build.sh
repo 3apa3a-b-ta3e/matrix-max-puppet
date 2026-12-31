@@ -1,0 +1,13 @@
+#!/bin/sh
+# Builds the matrix-max-puppet binary. CGO is required for the SQLite driver.
+set -e
+MAUTRIX_VERSION=$(grep 'maunium.net/go/mautrix ' go.mod | awk '{ print $2 }')
+TAG=$(git describe --exact-match --tags 2>/dev/null || true)
+COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+go build -ldflags="-s -w \
+  -X main.Tag=$TAG \
+  -X main.Commit=$COMMIT \
+  -X main.BuildTime=$BUILD_TIME \
+  -X maunium.net/go/mautrix.GoModVersion=$MAUTRIX_VERSION" \
+  -o matrix-max-puppet ./cmd/matrix-max-puppet "$@"

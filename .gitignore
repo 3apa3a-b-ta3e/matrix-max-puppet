@@ -1,0 +1,8 @@
+/matrix-max-puppet
+/data/
+*.db
+*.db-shm
+*.db-wal
+config.yaml
+registration.yaml
+logs/
