@@ -1,9 +1,9 @@
 # Builds the bridge from source. CGO is needed for the SQLite driver (Postgres needs nothing extra).
 # The compiler always runs on the building machine's own architecture and cross-compiles for the
 # target (tonistiigi/xx): emulating it took over 20 minutes for arm64.
-FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.9.0@sha256:c64defb9ed5a91eacb37f96ccc3d4cd72521c4bd18d5442905b95e2226b0e707 AS xx
+FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0@sha256:40fe21f44bb8cddf1eb1226db190d0a984118f62ee02a91b77d99448d28264a6 AS xx
 
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS builder
 
 COPY --from=xx / /
 RUN apk add --no-cache git ca-certificates clang lld
@@ -16,7 +16,7 @@ RUN xx-apk add --no-cache gcc musl-dev
 COPY . .
 RUN GO=xx-go CGO_ENABLED=1 ./build.sh && xx-verify matrix-max-puppet
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 ENV UID=1337 \
     GID=1337
