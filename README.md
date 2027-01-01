@@ -320,6 +320,10 @@ sends the code. A login remembers its transport, so reconnects use the same one.
 Some of MAX's file servers also have certificates from the Russian Trusted Root CA. The bridge accepts
 them for media from `oneme.ru` and `max.ru` only, never for other hosts or a proxy.
 
+The bridge offers post-quantum key exchange first and P-256 alone last. What MAX agrees on is in the log,
+once for each server (`TLS connection`, with `key_exchange`, `post_quantum` and `certificate_keys`).
+Nothing is refused for it.
+
 ### App versions
 
 What the bridge tells MAX it is:

@@ -33,7 +33,7 @@ import (
 
 // MAX's file servers may have certificates from the Russian root. No other host and no proxy may.
 func TestMediaCertificates(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -26,6 +26,8 @@ the database any more, so make a backup first.
   made with `create-group`. **Note:** until now, such changes only happened in the Matrix room. Now they
   change the chat in MAX for everyone, so removing someone from the room removes them from the group.
 - Polls, in both directions. You can vote from Matrix, and `poll-results` shows how a poll stands.
+- The log says what each of MAX's servers agrees on for TLS: the key exchange, whether it is post-quantum,
+  and the certificates' keys.
 
 **Changed**
 - After a reconnect, only the chats in which something has happened are synced. Pauses are random, and

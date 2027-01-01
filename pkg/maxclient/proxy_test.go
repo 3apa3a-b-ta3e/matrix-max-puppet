@@ -198,7 +198,7 @@ func TestMobileProxy(t *testing.T) {
 			cfg := Config{Mobile: true, TCPHost: "example.com", TCPPort: 4443, Proxy: tc.scheme + "://" + tc.user + addr}
 			cli := New(cfg, zerolog.Nop())
 			started := time.Now()
-			tr, err := dialTCP(context.Background(), &cli.cfg, cli.proxy)
+			tr, err := dialTCP(context.Background(), &cli.cfg, cli.proxy, nil)
 			if time.Since(started) > 4*time.Second {
 				t.Error("it took too long")
 			}
