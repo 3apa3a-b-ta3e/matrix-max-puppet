@@ -110,6 +110,9 @@ type mediaTransport struct {
 func newMediaTransport(others *http.Transport, proxyURL *url.URL) *mediaTransport {
 	t := &mediaTransport{max: others.Clone(), others: others}
 	t.max.TLSClientConfig = &tls.Config{RootCAs: maxRoots(), MinVersion: tls.VersionTLS12}
+	if others.TLSClientConfig != nil {
+		t.max.TLSClientConfig.VerifyConnection = others.TLSClientConfig.VerifyConnection
+	}
 	if proxyURL != nil {
 		// http.Transport would take the same root certificates for the connection to the proxy
 		t.max.Proxy = nil
@@ -142,7 +145,7 @@ func isMAXHost(host string) bool {
 // handshake.
 var dialTimeout = 30 * time.Second
 
-func dialTCP(ctx context.Context, cfg *Config, proxyURL *url.URL) (*tcpTransport, error) {
+func dialTCP(ctx context.Context, cfg *Config, proxyURL *url.URL, report func(tls.ConnectionState) error) (*tcpTransport, error) {
 	addr := net.JoinHostPort(cfg.TCPHost, fmt.Sprintf("%d", cfg.TCPPort))
 
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
@@ -162,6 +165,8 @@ func dialTCP(ctx context.Context, cfg *Config, proxyURL *url.URL) (*tcpTransport
 		ServerName: cfg.TCPHost,
 		RootCAs:    maxRoots(),
 		MinVersion: tls.VersionTLS12,
+
+		VerifyConnection: report,
 	})
 	tlsCtx, cancelTLS := context.WithTimeout(ctx, dialTimeout)
 	defer cancelTLS()

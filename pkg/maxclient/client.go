@@ -9,6 +9,7 @@ package maxclient
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -188,6 +189,10 @@ func New(cfg Config, log zerolog.Logger) *Client {
 	if proxyErr != nil || proxyURL != nil {
 		transport.Proxy = func(*http.Request) (*url.URL, error) { return proxyURL, proxyErr }
 	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	transport.TLSClientConfig.VerifyConnection = tlsReport(log)
 	return &Client{
 		cfg:           cfg,
 		log:           log,
@@ -240,7 +245,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	var tr transport
 	var err error
 	if c.cfg.Mobile {
-		tr, err = dialTCP(ctx, &c.cfg, c.proxy)
+		tr, err = dialTCP(ctx, &c.cfg, c.proxy, tlsReport(c.log))
 	} else {
 		tr, err = dialWebSocket(ctx, &c.cfg, c.http.Transport)
 	}
