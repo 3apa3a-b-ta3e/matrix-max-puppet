@@ -65,8 +65,8 @@ own user account**, the same way the web client at web.max.ru does. That means:
 | Read receipts and typing | ✗ | ✓ both ways |
 | Formatting | Plain text | Bold, italic, underline, strike, code, links, quotes |
 | Media | Photos, files, video, audio, stickers | Same, plus captions and voice messages |
-| History backfill | ✗ | ✓ (bridgev2 backfill queue) |
-| Messages during downtime | Lost in the Matrix → MAX direction | Caught up through backfill |
+| History | ✗ | ✓ (the latest messages when a room is created) |
+| Messages during downtime | Lost in the Matrix → MAX direction | Caught up on (with `backfill.enabled`) |
 | Encrypted Matrix rooms | Refused | ✓ (end-to-bridge encryption) |
 
 ## Features
@@ -81,7 +81,7 @@ own user account**, the same way the web client at web.max.ru does. That means:
 - [x] Service messages (member added/removed, title changed, …) as notices, followed by a member list resync
 - [x] Chat names, topics, avatars, members, admins (power levels)
 - [x] User names, avatars, phone numbers
-- [x] Backfill of history (when enabled in the config)
+- [x] History and messages missed during downtime (with `backfill.enabled` in the config)
 
 **Matrix → MAX**
 - [x] Text, notices, emotes with formatting
@@ -147,8 +147,17 @@ appservice method: add your homeserver to `double_puppet.secrets`. See
 
 ### Backfill
 
-Enable `backfill.enabled: true` in the config to fetch history when portals
-are created and to catch up on messages missed while the bridge was offline.
+Set `backfill.enabled: true` in the config. It's off by default in bridgev2, and without
+it every message sent while the bridge was offline, even for a moment, is missing in
+Matrix.
+
+- **New rooms** get the latest `backfill.max_initial_messages` messages of the chat,
+  however old they are. Older history isn't fetched: bridgev2's backfill queue
+  (`backfill.queue`) only works with Beeper's homeserver, not with Synapse, Dendrite or
+  Conduit.
+- **After a disconnect** the bridge catches up on every chat that got messages since, also
+  on those beyond `network.chat_sync_limit`. A chat without a room gets one, as it would
+  have when the message arrived.
 
 Up to `backfill.max_catchup_messages` (default 500) are caught up on in each chat.
 If more were missed, the newest ones are bridged and a notice in the room says that
@@ -193,7 +202,9 @@ pkg/connector/          bridgev2 network connector
   client.go             NetworkAPI: lifecycle, reconnect, chat sync, caches
   login.go              QR / phone / token login flows
   handlemax.go          MAX events → bridgev2 remote events
+  queue.go              one queue of events per chat, bundled reaction updates
   tomatrix.go           MAX message → Matrix content (formatting, media)
+  edits.go              edits made in MAX, without fetching the same media again
   handlematrix.go       Matrix events → MAX requests
   fromatrix.go          Matrix HTML → MAX text + formatting elements
   chatinfo.go           chats/users → bridgev2 ChatInfo/UserInfo

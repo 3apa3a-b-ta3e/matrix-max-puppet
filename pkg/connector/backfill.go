@@ -20,12 +20,7 @@ import (
 	"matrix-max-puppet/pkg/maxclient"
 )
 
-const (
-	maxHistoryBatch = 100
-	// initialWindow is how old messages may be to be fetched when a room is created. Older ones are
-	// left to the backfill queue.
-	initialWindow = 24 * time.Hour
-)
+const maxHistoryBatch = 100
 
 func (mc *MaxClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if !params.Forward {
@@ -70,18 +65,20 @@ func (mc *MaxClient) fetchMessages(ctx context.Context, params bridgev2.FetchMes
 	var msgs []*maxclient.Message
 	skipped := false
 	if params.Forward {
-		// Messages newer than the anchor (catching up after downtime). bridgev2 asks only once and
-		// wants everything, up to its limit. It drops those it has already bridged itself.
-		since := anchorTS
-		if since == 0 {
-			since = time.Now().Add(-initialWindow).UnixMilli()
-		}
+		// bridgev2 asks only once and wants everything, up to its limit. It drops the messages it has
+		// already bridged itself.
 		limit := params.Count
 		if limit <= 0 {
 			limit = maxHistoryBatch
 		}
 		newest, _ := params.BundledData.(newestMessageTime)
-		msgs, skipped, err = fetchNewer(log.WithContext(ctx), cli, chatID, since, anchorID, int64(newest), limit)
+		if params.AnchorMessage == nil {
+			// The latest messages, for a new room
+			msgs, skipped, err = fetchLatest(log.WithContext(ctx), cli, chatID, int64(newest), limit)
+		} else {
+			// Messages newer than the anchor, to catch up after downtime
+			msgs, skipped, err = fetchNewer(log.WithContext(ctx), cli, chatID, anchorTS, anchorID, int64(newest), limit)
+		}
 		if err != nil {
 			return nil, err
 		}
