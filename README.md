@@ -127,7 +127,8 @@ $EDITOR config.yaml                         # homeserver, database, permissions,
 
 With Docker, run `docker compose up` three times: the first start writes
 `data/config.yaml`, the second writes `data/registration.yaml`, and the third
-runs the bridge.
+runs the bridge. The image has a health check, which asks the bridge itself whether it's
+ready; set `MAX_BRIDGE_PORT` if `appservice.port` isn't 29340.
 
 General bridge setup (homeserver registration, permissions, encryption) works the same as
 for every mautrix bridge: see <https://docs.mau.fi/bridges/go/setup.html>.
@@ -158,7 +159,10 @@ After logging in, the bridge creates portal rooms for your most recent chats
 Update by replacing the binary or the image: the database is migrated at the start. Make a
 backup of it first, because **there is no way back to a version from before January 2027**:
 message IDs then got the chat's ID in front (MAX's IDs are only unique within a chat), and
-older versions don't find messages stored in this way.
+older versions don't find messages stored in this way. The first start with a newer version takes
+about a minute longer per million messages.
+
+[CHANGELOG.md](CHANGELOG.md) says what else has changed.
 
 ### Double puppeting
 
@@ -193,6 +197,16 @@ addresses, with a username and password if needed (special characters in them ha
 be percent-encoded). HTTP proxies have to allow `CONNECT` to port 443. The bridge
 doesn't start if the address is invalid, and never connects around the proxy.
 
+### Reconnecting
+
+When the connection is lost, the bridge connects again after a few seconds, then after longer
+pauses of up to five minutes. Every pause is made longer by a random 20 to 50 %, and several
+logins connect one after another, so that they don't all reach MAX at once after an outage.
+
+Then it only syncs the chats in which something has happened in the meantime. The most recent
+`network.chat_sync_limit` chats are all synced when the bridge starts, and with the first
+reconnect after more than a day.
+
 ### When MAX refuses the login
 
 If MAX says that the session is no longer valid, the bridge stops and asks you to log
@@ -201,6 +215,10 @@ after longer and longer pauses of up to an hour. An error it doesn't know, but w
 could mean an invalid session, is retried in the same way seven times (about an hour)
 before it's taken for one. The error code is in the log. MAX doesn't document its codes: please
 report ones that are handled wrongly.
+
+If MAX already refuses the handshake, before the login, the app version that the bridge presents
+is probably too old. The bridge says so, keeps the session and goes on trying, at most once an
+hour. [App versions](#app-versions) says what to do.
 
 ## Architecture
 
@@ -233,6 +251,7 @@ pkg/connector/          bridgev2 network connector
   catchup.go            messages missed while disconnected
   startchat.go          resolve user IDs and phone numbers, contact list
   capabilities.go       room features advertised to Matrix clients
+update-fingerprints.sh  takes over newer Android app versions from PyMax
 ```
 
 ### Protocol notes
@@ -273,17 +292,26 @@ What the bridge tells MAX it is:
 
 | Login | Presents | Comes from |
 |---|---|---|
-| `login phone` | Android app **26.37.1** (build 6900) | the newest entry of `pkg/maxclient/fingerprints.json` |
-| `login qr`, `login token` | web client **26.11.11** | `network.connection.app_version` in the config |
+| `login phone` | Android app **26.37.1** (build 6900) | the newest entry of `pkg/maxclient/fingerprints.json`, or of `network.connection.fingerprints_file` |
+| `login qr`, `login token` | web client **26.11.11** | the bridge, or `network.connection.app_version` in the config |
 
 Last compared on 2027-01-01 with PyMax 2.5.1 (released 2026-12-27), the newest release:
 its newest Android version is the same, and the hashes of all eight embedded versions
 (26.33.1 to 26.37.1) match. PyMax presents 26.11.8 as its web version.
 
-When MAX stops accepting the Android version, refresh the file from PyMax's
-`src/pymax/_data/apk_fingerprints.json` (newest version first) and rebuild. The web version
-only has to be changed in the config. It is written there when the config is created, so a
-newer default doesn't reach an existing installation.
+A workflow compares them every Monday and opens an issue when PyMax has a newer one.
+
+When MAX stops accepting a version, update the bridge. If there's no newer bridge yet:
+
+- **Android:** download PyMax's
+  [`apk_fingerprints.json`](https://github.com/MaxApiTeam/PyMax/blob/main/src/pymax/_data/apk_fingerprints.json),
+  set `network.connection.fingerprints_file` to its path, and restart the bridge.
+  `./update-fingerprints.sh` updates the built-in file in the source.
+- **Web:** set `network.connection.app_version` to the version that web.max.ru has now.
+
+Leave both empty otherwise, so that the built-in versions are used and updated with the bridge.
+Earlier versions wrote their web version into the config; the bridge ignores the values that
+were the defaults then.
 
 ### When something breaks
 
@@ -305,7 +333,7 @@ decoding, and the WebSocket client (request/response matching, errors,
 concurrency, upload notifications) against an in-process fake server.
 `bridge_test.go` runs the connector in a real bridgev2 bridge between a fake MAX
 and a fake Matrix, for catching up after downtime, reconnecting, refused logins, the login
-steps, channels, reactions and mentions. The proxy tests connect the mobile transport through
+steps, channels, reactions, mentions and what is synced after a reconnect. The proxy tests connect the mobile transport through
 fake proxies.
 
 What comes from MAX is decoded with limits on size and depth. Fuzz tests look for data that gets

@@ -34,7 +34,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 // These tests run the connector in a real bridgev2 bridge, between a fake MAX and a fake Matrix.
@@ -818,6 +818,8 @@ func TestAfterRefusal(t *testing.T) {
 		{code: "session.strange", refusals: maxUnknownRefusals, giveUp: true},
 		{code: "server.error", refusals: 1000},
 		{code: "unknown", refusals: 1000},
+		{code: "version.outdated", refusals: 1, pause: time.Minute},
+		{code: "auth.version", refusals: 1000, pause: time.Hour},
 	} {
 		pause, giveUp := afterRefusal(&maxclient.Error{Opcode: maxclient.OpLogin, Code: tc.code, Message: tc.message}, tc.refusals)
 		if pause != tc.pause || giveUp != tc.giveUp {

@@ -26,7 +26,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 func (mc *MaxClient) convertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg *maxclient.Message) (*bridgev2.ConvertedMessage, error) {

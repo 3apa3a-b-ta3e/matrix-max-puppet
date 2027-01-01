@@ -19,7 +19,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 // eventLoop takes server events from the connection, outside of its read loop. The events of each

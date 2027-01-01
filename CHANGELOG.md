@@ -1,0 +1,34 @@
+# Changelog
+
+Images are tagged with the commit they were built from (`sha-…`); there are no numbered releases yet.
+The newest changes are at the top.
+
+## January 2027
+
+**Before you update:** message IDs in the database get the chat's ID in front at the first start
+([#30](https://github.com/3apa3a-b-ta3e/matrix-max-puppet/pull/30)). Versions from before that can't use
+the database any more, so make a backup first.
+
+**Added**
+- Newer Android app versions can be used without updating the bridge
+  (`network.connection.fingerprints_file`), and the bridge says when MAX refuses its version.
+- Mentions in both directions. Channel posts are shown as the channel's.
+- A wrong SMS code or password can be entered again. Logins that aren't finished end by themselves.
+- Messages missed while disconnected are caught up on in all chats, with a notice if some are missing.
+- HTTP and SOCKS5 proxies for everything, also for phone logins and media.
+- A health check in the image, and a Russian README.
+
+**Changed**
+- After a reconnect, only the chats in which something has happened are synced. Pauses are random, and
+  several logins don't connect at the same moment.
+- `app_version` and `user_agent` are empty in the config by default. The former default values are
+  ignored, so that the built-in ones are used.
+- After a rate limit or an unknown error the session is kept, and the login is tried again later.
+- The Go module is `github.com/3apa3a-b-ta3e/matrix-max-puppet`.
+
+**Fixed**
+- Messages from different chats with the same ID were mixed up.
+- Events of a chat could be handled in the wrong order, and many reactions caused as many requests.
+- Edits fetched and sent the same media again.
+- Data from MAX could make the bridge use any amount of memory; now there are limits.
+- Tokens, phone numbers and passwords could get into the log.

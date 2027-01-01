@@ -8,9 +8,12 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -22,12 +25,13 @@ import (
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 const (
 	StateCodeConnectFailed status.BridgeStateErrorCode = "max-connect-failed"
 	StateCodeLoginRefused  status.BridgeStateErrorCode = "max-login-refused"
+	StateCodeOldVersion    status.BridgeStateErrorCode = "max-version-refused"
 	StateCodeLoggedOut     status.BridgeStateErrorCode = "max-logged-out"
 	StateCodeNotLoggedIn   status.BridgeStateErrorCode = "max-not-logged-in"
 )
@@ -36,6 +40,7 @@ func init() {
 	status.BridgeStateHumanErrors.Update(status.BridgeStateErrorMap{
 		StateCodeConnectFailed: "Failed to connect to MAX",
 		StateCodeLoginRefused:  "MAX refuses the login at the moment, the bridge will try again",
+		StateCodeOldVersion:    "MAX refuses the connection, maybe because of the app version that the bridge presents. Please update the bridge",
 		StateCodeLoggedOut:     "Logged out from MAX, please log in again",
 		StateCodeNotLoggedIn:   "Not logged in to MAX",
 	})
@@ -69,6 +74,10 @@ type MaxClient struct {
 	catchUps atomic.Pointer[catchUps]
 	// missed contains the chats (int64) in which catching up has failed.
 	missed sync.Map
+
+	// unsynced contains the chats whose sync after a login wasn't finished.
+	unsynced     sync.Map     // chat ID -> true
+	lastFullSync atomic.Int64 // unix time
 
 	// reactions contains the reactions that will be synced in a moment.
 	reactions reactionQueue
@@ -241,17 +250,50 @@ func afterRefusal(err *maxclient.Error, refusals int) (pause time.Duration, give
 	switch {
 	case err.IsInvalidToken():
 		return 0, true
+	case err.MayBeOldVersion():
+		return refusalPause(refusals), false
 	case err.MayBeInvalidToken() && refusals >= maxUnknownRefusals:
 		return 0, true
 	case err.MayBeInvalidToken(), err.IsRateLimit():
-		pause = firstRefusalPause
-		for i := 1; i < refusals && pause < maxRefusalPause; i++ {
-			pause *= 2
-		}
-		return min(pause, maxRefusalPause), false
+		return refusalPause(refusals), false
 	default:
 		return 0, false
 	}
+}
+
+func refusalPause(refusals int) time.Duration {
+	pause := firstRefusalPause
+	for i := 1; i < refusals && pause < maxRefusalPause; i++ {
+		pause *= 2
+	}
+	return min(pause, maxRefusalPause)
+}
+
+// withJitter makes a pause 20 to 50 % longer, so that not everyone comes back at the same moment after an
+// outage.
+func withJitter(pause time.Duration) time.Duration {
+	return pause + time.Duration((0.2+0.3*rand.Float64())*float64(pause))
+}
+
+// connectSlots spreads the connections of different logins: after a start or an outage they would all be
+// made at once, from the same address.
+type connectSlots struct {
+	lock sync.Mutex
+	next time.Time
+	last networkid.UserLoginID
+}
+
+// take returns how long the login has to wait before it connects.
+func (s *connectSlots) take(login networkid.UserLoginID, now time.Time) time.Duration {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	wait := max(s.next.Sub(now), 0)
+	if login == s.last {
+		wait = 0
+	}
+	s.last = login
+	s.next = now.Add(wait + time.Second + rand.N(2*time.Second))
+	return wait
 }
 
 // runLoop keeps the connection alive, reconnecting with exponential backoff.
@@ -274,7 +316,7 @@ func (mc *MaxClient) runLoop(ctx context.Context, events chan *maxclient.Frame) 
 			backoff = 2 * time.Second
 		}
 		var apiErr *maxclient.Error
-		if errors.As(err, &apiErr) && apiErr.Opcode == maxclient.OpLogin {
+		if errors.As(err, &apiErr) && (apiErr.Opcode == maxclient.OpLogin || apiErr.Opcode == maxclient.OpSessionInit) {
 			refusals++
 			pause, giveUp := afterRefusal(apiErr, refusals)
 			if giveUp {
@@ -287,11 +329,16 @@ func (mc *MaxClient) runLoop(ctx context.Context, events chan *maxclient.Frame) 
 				return
 			}
 			if pause > 0 {
+				pause = withJitter(pause).Round(time.Second)
+				stateCode := StateCodeLoginRefused
+				if apiErr.MayBeOldVersion() {
+					stateCode = StateCodeOldVersion
+				}
 				mc.log.Warn().Err(err).Str("error_code", apiErr.Code).Int("refusals", refusals).
 					Stringer("retry_in", pause).Msg("MAX refused the login, keeping the session")
 				mc.userLogin.BridgeState.Send(status.BridgeState{
 					StateEvent: status.StateTransientDisconnect,
-					Error:      StateCodeLoginRefused,
+					Error:      stateCode,
 					Message:    fmt.Sprintf("%v (next attempt in %s)", apiErr, pause),
 				})
 				select {
@@ -302,14 +349,15 @@ func (mc *MaxClient) runLoop(ctx context.Context, events chan *maxclient.Frame) 
 				continue
 			}
 		}
-		mc.log.Warn().Err(err).Dur("retry_in", backoff).Msg("Disconnected from MAX")
+		pause := withJitter(backoff)
+		mc.log.Warn().Err(err).Stringer("retry_in", pause).Msg("Disconnected from MAX")
 		mc.userLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateTransientDisconnect,
 			Error:      StateCodeConnectFailed,
 			Message:    fmt.Sprintf("%v", err),
 		})
 		select {
-		case <-time.After(backoff):
+		case <-time.After(pause):
 		case <-ctx.Done():
 			return
 		}
@@ -319,6 +367,11 @@ func (mc *MaxClient) runLoop(ctx context.Context, events chan *maxclient.Frame) 
 
 func (mc *MaxClient) connectOnce(ctx context.Context, events chan *maxclient.Frame) error {
 	mc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
+	select {
+	case <-time.After(mc.main.slots.take(mc.userLogin.ID, time.Now())):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	meta := mc.meta()
 	cli := maxclient.New(mc.main.Config.clientConfig(meta.DeviceID, meta.InstanceID, meta.Mobile), mc.log.With().Str("component", "max transport").Logger())
 	var tooMany atomic.Bool
@@ -385,10 +438,17 @@ func (mc *MaxClient) connectOnce(ctx context.Context, events chan *maxclient.Fra
 	}
 	synced := make(chan struct{}) // closed if the chats could be synced
 	since := meta.ChatsSync
+	syncEnded := make(chan struct{})
 	go func() {
+		defer close(syncEnded)
 		if mc.syncChats(ctx, cli, resp.Chats, since) {
 			close(synced)
 		}
+		mc.subscribeChats(ctx, cli, len(resp.Chats))
+	}()
+	defer func() { // so that it doesn't get in the way of the next connection's
+		cli.Close()
+		<-syncEnded
 	}()
 
 	// What arrives from now on is bridged, so after the next login only what is newer than this has to
@@ -447,13 +507,20 @@ func (mc *MaxClient) updateRemoteProfile(ctx context.Context, self *maxclient.Us
 	}
 }
 
-// syncChats creates or updates portals for the most recent chats, and for those that got messages
-// since the given time (unix ms, 0 if that isn't known). It returns false if that failed.
+// fullSyncInterval is how often the most recent chats are all synced, and not only those in which
+// something has happened.
+const fullSyncInterval = 24 * time.Hour
+
+// syncChats creates or updates portals for chats in which something has happened since the given time
+// (unix ms, 0 if that isn't known). When the bridge starts, and then at most once a day, it does that for
+// the most recent chats in any case. It returns false if that failed.
 func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initial []*maxclient.Chat, since int64) bool {
+	started := time.Now()
+	full := since == 0 || started.Sub(time.Unix(mc.lastFullSync.Load(), 0)) > fullSyncInterval
 	limit := mc.main.Config.ChatSyncLimit
 	oldest := int64(0) // when something last happened in the last chat of the list so far
 	known := make(map[int64]bool, len(initial))
-	chats := make([]*maxclient.Chat, 0, len(initial))
+	synced := 0
 	// Each page is queued before the next one is requested, to catch up on the chats before
 	// anything new happens in them.
 	add := func(page []*maxclient.Chat) (added int) {
@@ -467,13 +534,13 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 				oldest = t
 			}
 			missed := since > 0 && chat.LastMessage != nil && int64(chat.LastMessage.Time) > since
-			if limit > 0 && len(chats) >= limit && !missed || ctx.Err() != nil {
+			if limit > 0 && len(known) > limit && !missed || ctx.Err() != nil {
 				continue
 			}
-			chats = append(chats, chat)
 			mc.cacheChat(chat)
-			if chat.Type != maxclient.ChatTypeChannel || mc.main.Config.BridgeChannels {
-				mc.queueChatResync(chat, true)
+			if full || missed || int64(chat.LastEventTime) > since || mc.isUnsynced(int64(chat.ID)) {
+				synced++
+				mc.queueSync(chat)
 			}
 		}
 		return added
@@ -482,7 +549,7 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 	// Page backwards through the chat list until the limit is reached, and the time the bridge was
 	// last connected.
 	ok := true
-	for oldest > 0 && (len(chats) < limit || since > 0 && oldest > since) {
+	for oldest > 0 && (full && len(known) < limit || since > 0 && oldest > since) {
 		more, err := cli.ListChats(ctx, oldest)
 		if err != nil {
 			mc.log.Warn().Err(err).Msg("Failed to fetch more chats")
@@ -493,21 +560,91 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 			break
 		}
 	}
-	for _, chat := range chats {
-		if ctx.Err() != nil || mc.getClient() != cli {
-			return false
+	// What was lost with an earlier connection, in chats that nothing has happened in since then
+	mc.unsynced.Range(func(key, _ any) bool {
+		if chat := mc.cachedChat(key.(int64)); chat != nil && !known[key.(int64)] {
+			synced++
+			mc.queueSync(chat)
 		}
-		if chat.Type == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
-			continue
-		}
-		mc.ensureSubscribed(ctx, int64(chat.ID))
-		time.Sleep(subscribeInterval)
+		return true
+	})
+	if ctx.Err() != nil || mc.getClient() != cli {
+		return false
+	}
+	mc.log.Debug().Bool("full", full).Int("chats", len(known)).Int("synced", synced).Msg("Queued the sync of the chats")
+	if ok && full {
+		mc.lastFullSync.Store(started.Unix())
 	}
 	return ok
 }
 
-// subscribeInterval spaces out the subscriptions made on connect.
-const subscribeInterval = 50 * time.Millisecond
+// queueSync queues the resync of a chat, which is repeated after the next login if the connection is lost
+// before or while that is handled.
+func (mc *MaxClient) queueSync(chat *maxclient.Chat) {
+	if chat.Type == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
+		return
+	}
+	chatID, cli := int64(chat.ID), mc.getClient()
+	mc.unsynced.Store(chatID, true)
+	evt := mc.chatResync(chat, true)
+	evt.PostHandleFunc = func(context.Context, *bridgev2.Portal) {
+		if _, failed := mc.missed.Load(chatID); !failed && cli != nil && mc.getClient() == cli {
+			mc.unsynced.Delete(chatID)
+		}
+	}
+	mc.userLogin.QueueRemoteEvent(evt)
+}
+
+func (mc *MaxClient) isUnsynced(chatID int64) bool {
+	_, unsynced := mc.unsynced.Load(chatID)
+	return unsynced
+}
+
+var (
+	// How far apart the chats are subscribed to after a login: those in which something has happened
+	// lately, and the others.
+	subscribeInterval     = 250 * time.Millisecond
+	idleSubscribeInterval = 2 * time.Second
+)
+
+// idleChatAge is how long nothing must have happened in a chat to subscribe to it slowly.
+const idleChatAge = 7 * 24 * time.Hour
+
+// subscribeChats subscribes to the most recent chats, at least as many as given.
+func (mc *MaxClient) subscribeChats(ctx context.Context, cli *maxclient.Client, count int) {
+	for i, chat := range mc.recentChats(max(count, mc.main.Config.ChatSyncLimit)) {
+		if i > 0 {
+			pause := subscribeInterval
+			if time.Since(time.UnixMilli(int64(chat.LastEventTime))) > idleChatAge {
+				pause = idleSubscribeInterval
+			}
+			select {
+			case <-time.After(withJitter(pause)):
+			case <-cli.Done():
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+		if mc.getClient() != cli {
+			return
+		}
+		mc.ensureSubscribed(ctx, int64(chat.ID))
+	}
+}
+
+// recentChats returns the known chats that are bridged, those first in which something happened last.
+func (mc *MaxClient) recentChats(limit int) (chats []*maxclient.Chat) {
+	mc.chatCacheLock.RLock()
+	for _, chat := range mc.chatCache {
+		if chat.Type != maxclient.ChatTypeChannel || mc.main.Config.BridgeChannels {
+			chats = append(chats, chat)
+		}
+	}
+	mc.chatCacheLock.RUnlock()
+	slices.SortFunc(chats, func(a, b *maxclient.Chat) int { return cmp.Compare(b.LastEventTime, a.LastEventTime) })
+	return chats[:min(limit, len(chats))]
+}
 
 // ensureSubscribed subscribes to live updates of a chat, once per connection.
 // MAX only pushes reaction changes for chats the client is subscribed to (as
@@ -533,27 +670,30 @@ func (mc *MaxClient) ensureSubscribed(ctx context.Context, chatID int64) {
 }
 
 func (mc *MaxClient) queueChatResync(chat *maxclient.Chat, createPortal bool) {
-	chatCopy := chat
+	mc.userLogin.QueueRemoteEvent(mc.chatResync(chat, createPortal))
+}
+
+func (mc *MaxClient) chatResync(chat *maxclient.Chat, createPortal bool) *simplevent.ChatResync {
 	var newest newestMessageTime
 	if chat.LastMessage != nil {
 		newest = newestMessageTime(chat.LastMessage.Time)
 	}
-	mc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
+	return &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
 			PortalKey:    mc.makePortalKey(int64(chat.ID), chat.Type),
 			CreatePortal: createPortal,
 			Timestamp:    time.UnixMilli(int64(chat.LastEventTime)),
 			LogContext: func(c zerolog.Context) zerolog.Context {
-				return c.Int64("chat_id", int64(chatCopy.ID)).Str("chat_type", chatCopy.Type)
+				return c.Int64("chat_id", int64(chat.ID)).Str("chat_type", chat.Type)
 			},
 		},
 		GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-			return mc.chatToInfo(ctx, chatCopy), nil
+			return mc.chatToInfo(ctx, chat), nil
 		},
 		LatestMessageTS:     time.UnixMilli(int64(chat.LastEventTime)),
 		BundledBackfillData: newest,
-	})
+	}
 }
 
 func (mc *MaxClient) makePortalKey(chatID int64, chatType string) networkid.PortalKey {

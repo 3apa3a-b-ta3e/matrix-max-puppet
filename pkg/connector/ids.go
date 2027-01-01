@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 )
@@ -81,6 +82,7 @@ func addChatsToMessageIDs(ctx context.Context, db *database.Database) error {
 	if db.KV.Get(ctx, keyMessageIDsHaveChat) != "" {
 		return nil
 	}
+	zerolog.Ctx(ctx).Info().Msg("Adding the chats to the stored message IDs, which takes about a minute per million messages")
 	return db.DoTxn(ctx, nil, func(ctx context.Context) error {
 		// Reactions follow their message. The portal's ID is the chat's.
 		for _, query := range []string{

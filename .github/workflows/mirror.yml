@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       images:
-        description: "Space-separated source images (registry/repo:tag), e.g. dock.mau.dev/mautrix/telegram:v0.2611.0"
+        description: "Space-separated source images (registry/repo:tag, with or without @sha256:digest), e.g. dock.mau.dev/mautrix/telegram:v0.2611.0"
         required: true
 
 jobs:
@@ -16,8 +16,8 @@ jobs:
     permissions:
       packages: write
     steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -29,8 +29,11 @@ jobs:
         run: |
           set -euo pipefail
           for src in $IMAGES; do
-            path=${src#*/}            # mautrix/telegram:v0.2611.0
-            name=${path%%:*}; tag=${path##*:}
+            path=${src#*/}            # mautrix/telegram:v0.2611.0@sha256:…
+            path=${path%%@*}          # mautrix/telegram:v0.2611.0
+            name=${path%%:*}; tag=${path#"$name"}; tag=${tag#:}
+            # The copy is found by its tag, so an image given by its digest alone needs one as well
+            [ -n "$tag" ] || { echo "::error::$src has no tag"; exit 1; }
             dst="ghcr.io/${OWNER}/${name//\//-}:${tag}"   # ghcr.io/owner/mautrix-telegram:v0.2611.0
             docker buildx imagetools create --tag "$dst" "$src"
             digest=$(docker buildx imagetools inspect "$dst" --format '{{json .Manifest.Digest}}' | tr -d '"')
