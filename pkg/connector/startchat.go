@@ -10,37 +10,51 @@ package connector
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 
 	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
-// ResolveIdentifier resolves a MAX user ID or phone number (+7...) and optionally creates a DM portal.
+// parseIdentifier tells phone numbers from MAX user IDs. Russian numbers are also recognised without a plus:
+// taking one for an ID could find a stranger. "id:" in front makes it an ID in any case.
+func parseIdentifier(identifier string) (phone string, userID int64, err error) {
+	identifier = strings.TrimSpace(identifier)
+	if number, ok := strings.CutPrefix(identifier, "tel:"); ok {
+		return normalizePhone(number), 0, nil
+	}
+	number, isID := strings.CutPrefix(identifier, "id:")
+	if !isID && phonePattern.MatchString(identifier) {
+		return normalizePhone(identifier), 0, nil
+	}
+	if userID, err = strconv.ParseInt(strings.TrimSpace(number), 10, 64); err != nil || userID <= 0 {
+		return "", 0, fmt.Errorf("invalid identifier %q: expected a phone number, like +7 900 123-45-67, or a MAX user ID", identifier)
+	}
+	return "", userID, nil
+}
+
+// phonePattern matches what starts with a plus, and Russian numbers: 7, 8 or nothing, and then ten digits of
+// which the first is 9. There may be spaces, hyphens and brackets in between.
+var phonePattern = regexp.MustCompile(`^(\+[\d\s()-]+|([78][\s(-]*)?9([\s()-]*\d){9})$`)
+
+// ResolveIdentifier resolves a MAX user ID or phone number and optionally creates a DM portal.
 func (mc *MaxClient) ResolveIdentifier(ctx context.Context, identifier string, createChat bool) (*bridgev2.ResolveIdentifierResponse, error) {
 	cli, err := mc.requireClient()
 	if err != nil {
 		return nil, err
 	}
-	identifier = strings.TrimSpace(identifier)
+	phone, userID, err := parseIdentifier(identifier)
+	if err != nil {
+		return nil, err
+	}
 	var user *maxclient.User
-	if strings.HasPrefix(identifier, "+") || strings.HasPrefix(identifier, "tel:") {
-		phone := strings.TrimPrefix(identifier, "tel:")
-		phone = "+" + strings.Map(func(r rune) rune {
-			if r >= '0' && r <= '9' {
-				return r
-			}
-			return -1
-		}, phone)
+	if phone != "" {
 		user, err = cli.GetContactByPhone(ctx, phone)
 	} else {
-		var userID int64
-		userID, err = strconv.ParseInt(identifier, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid identifier %q: expected a MAX user ID or a phone number starting with +", identifier)
-		}
 		user, err = cli.GetContact(ctx, userID)
 	}
 	if err != nil {
@@ -95,18 +109,19 @@ func (mc *MaxClient) CreateChatWithGhost(ctx context.Context, ghost *bridgev2.Gh
 	return resp.Chat, nil
 }
 
-// GetContactList returns the user's MAX contacts (from the address book synced at login).
+// GetContactList returns the user's MAX contacts, from the address book that came with the login.
 func (mc *MaxClient) GetContactList(ctx context.Context) ([]*bridgev2.ResolveIdentifierResponse, error) {
-	mc.userCacheLock.RLock()
-	users := make([]*maxclient.User, 0, len(mc.userCache))
-	for _, user := range mc.userCache {
-		if int64(user.ID) != mc.selfID {
-			users = append(users, user)
-		}
+	contacts := mc.contacts.Load()
+	if contacts == nil {
+		return nil, bridgev2.ErrNotLoggedIn
 	}
-	mc.userCacheLock.RUnlock()
-	resp := make([]*bridgev2.ResolveIdentifierResponse, 0, len(users))
-	for _, user := range users {
+	resp := make([]*bridgev2.ResolveIdentifierResponse, 0, len(*contacts))
+	for _, userID := range *contacts {
+		user, err := mc.getUser(ctx, userID)
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Int64("user_id", userID).Msg("Left a contact out of the list")
+			continue
+		}
 		item, err := mc.makeResolveResponse(ctx, user, false)
 		if err != nil {
 			return nil, err

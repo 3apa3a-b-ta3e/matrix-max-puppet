@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"strconv"
 	"time"
 )
 
@@ -39,42 +38,100 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	return resp, withoutQueries(err)
 }
 
-// Download fetches a media URL (photo base URL, file URL, sticker URL, ...).
-func (c *Client) Download(ctx context.Context, mediaURL string, maxSize int64) ([]byte, string, error) {
+// Media is a file that's being downloaded. Its Body returns ErrMediaTooLarge where the limit is exceeded.
+type Media struct {
+	Body        io.ReadCloser
+	Size        int64 // 0 if MAX doesn't say
+	ContentType string
+}
+
+// limitedBody fails when there's more in it than allowed, where io.LimitedReader would just end.
+type limitedBody struct {
+	io.ReadCloser
+	max, left int64
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	if int64(len(p)) > b.left+1 {
+		p = p[:b.left+1]
+	}
+	n, err := b.ReadCloser.Read(p)
+	if b.left -= int64(n); b.left < 0 {
+		return 0, fmt.Errorf("%w (> %d bytes)", ErrMediaTooLarge, b.max)
+	}
+	return n, err
+}
+
+// OpenMedia starts to download a media URL (photo base URL, file URL, sticker URL, ...). The caller
+// closes the body. maxSize 0 is no limit.
+func (c *Client) OpenMedia(ctx context.Context, mediaURL string, maxSize int64) (*Media, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
 	if err != nil {
-		return nil, "", withoutQueries(err)
+		return nil, withoutQueries(err)
 	}
 	req.Header.Set("User-Agent", c.cfg.UserAgent.HeaderUserAgent)
 	req.Header.Set("Origin", c.cfg.Origin)
 	req.Header.Set("Referer", c.cfg.Origin+"/")
 	resp, err := c.do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("unexpected status %d downloading media", resp.StatusCode)
+		err = fmt.Errorf("unexpected status %d downloading media", resp.StatusCode)
+	} else if maxSize > 0 && resp.ContentLength > maxSize {
+		err = fmt.Errorf("%w (%d > %d bytes)", ErrMediaTooLarge, resp.ContentLength, maxSize)
 	}
-	if maxSize > 0 && resp.ContentLength > maxSize {
-		return nil, "", fmt.Errorf("%w (%d > %d bytes)", ErrMediaTooLarge, resp.ContentLength, maxSize)
+	if err != nil {
+		_ = resp.Body.Close()
+		return nil, err
 	}
-	var reader io.Reader = resp.Body
+	media := &Media{Body: resp.Body, Size: max(resp.ContentLength, 0), ContentType: resp.Header.Get("Content-Type")}
 	if maxSize > 0 {
-		reader = io.LimitReader(resp.Body, maxSize+1)
+		media.Body = &limitedBody{ReadCloser: resp.Body, max: maxSize, left: maxSize}
 	}
-	data, err := io.ReadAll(reader)
+	return media, nil
+}
+
+// Download fetches a media URL into memory, for small files.
+func (c *Client) Download(ctx context.Context, mediaURL string, maxSize int64) ([]byte, string, error) {
+	media, err := c.OpenMedia(ctx, mediaURL, maxSize)
 	if err != nil {
 		return nil, "", err
 	}
-	if maxSize > 0 && int64(len(data)) > maxSize {
-		return nil, "", fmt.Errorf("%w (> %d bytes)", ErrMediaTooLarge, maxSize)
+	defer media.Body.Close()
+	data, err := io.ReadAll(media.Body)
+	if err != nil {
+		return nil, "", err
 	}
-	return data, resp.Header.Get("Content-Type"), nil
+	return data, media.ContentType, nil
+}
+
+// ErrEmptyFile is returned for uploads without any data, which MAX has no way to express.
+var ErrEmptyFile = errors.New("the file is empty")
+
+// upload sends a file with what has to come before and after it. The file isn't read into memory, and
+// can be sent again if the connection breaks at the start.
+func (c *Client) upload(ctx context.Context, uploadURL string, before []byte, file io.ReaderAt, size int64, after []byte, header http.Header) (*http.Response, error) {
+	if size <= 0 {
+		return nil, ErrEmptyFile
+	}
+	body := func() (io.ReadCloser, error) {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(before), io.NewSectionReader(file, 0, size), bytes.NewReader(after))), nil
+	}
+	first, _ := body()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, first)
+	if err != nil {
+		return nil, withoutQueries(err)
+	}
+	req.GetBody = body
+	req.ContentLength = int64(len(before)) + size + int64(len(after))
+	req.Header = header
+	req.Header.Set("User-Agent", c.cfg.UserAgent.HeaderUserAgent)
+	return c.do(req)
 }
 
 // UploadPhoto uploads an image and returns the photo token to use in PhotoAttach.
-func (c *Client) UploadPhoto(ctx context.Context, data []byte, fileName, mimeType string) (string, error) {
+func (c *Client) UploadPhoto(ctx context.Context, file io.ReaderAt, size int64, fileName, mimeType string) (string, error) {
 	var info struct {
 		URL string `json:"url"`
 	}
@@ -98,23 +155,16 @@ func (c *Client) UploadPhoto(ctx context.Context, data []byte, fileName, mimeTyp
 	header := make(textproto.MIMEHeader)
 	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, fileName))
 	header.Set("Content-Type", mimeType)
-	part, err := writer.CreatePart(header)
-	if err != nil {
+	// The photo goes between what the writer writes before and after it
+	if _, err := writer.CreatePart(header); err != nil {
 		return "", err
 	}
-	if _, err = part.Write(data); err != nil {
+	start := body.Len()
+	if err := writer.Close(); err != nil {
 		return "", err
 	}
-	if err = writer.Close(); err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, info.URL, &body)
-	if err != nil {
-		return "", withoutQueries(err)
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.Header.Set("User-Agent", c.cfg.UserAgent.HeaderUserAgent)
-	resp, err := c.do(req)
+	resp, err := c.upload(ctx, info.URL, body.Bytes()[:start], file, size, body.Bytes()[start:],
+		http.Header{"Content-Type": {writer.FormDataContentType()}})
 	if err != nil {
 		return "", fmt.Errorf("photo upload failed: %w", err)
 	}
@@ -144,18 +194,12 @@ func (c *Client) UploadPhoto(ctx context.Context, data []byte, fileName, mimeTyp
 	return "", fmt.Errorf("photo upload response didn't contain a token")
 }
 
-func (c *Client) uploadBinary(ctx context.Context, uploadURL string, data []byte, fileName string, contentRange string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
-	if err != nil {
-		return withoutQueries(err)
-	}
-	req.ContentLength = int64(len(data))
-	req.Header.Set("Content-Disposition", "attachment; filename="+url.PathEscape(fileName))
-	req.Header.Set("Content-Range", contentRange)
-	req.Header.Set("Content-Length", strconv.Itoa(len(data)))
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("User-Agent", c.cfg.UserAgent.HeaderUserAgent)
-	resp, err := c.do(req)
+func (c *Client) uploadBinary(ctx context.Context, uploadURL string, file io.ReaderAt, size int64, fileName string, contentRange string) error {
+	resp, err := c.upload(ctx, uploadURL, nil, file, size, nil, http.Header{
+		"Content-Disposition": {"attachment; filename=" + url.PathEscape(fileName)},
+		"Content-Range":       {contentRange},
+		"Content-Type":        {"application/octet-stream"},
+	})
 	if err != nil {
 		return err
 	}
@@ -180,7 +224,7 @@ func (c *Client) waitAttach(ctx context.Context, ch chan struct{}) {
 }
 
 // UploadFile uploads a generic file and returns the file ID to use in FileAttach.
-func (c *Client) UploadFile(ctx context.Context, data []byte, fileName string) (Int, error) {
+func (c *Client) UploadFile(ctx context.Context, file io.ReaderAt, size int64, fileName string) (Int, error) {
 	var resp struct {
 		Info []uploadInfo `json:"info"`
 	}
@@ -193,8 +237,9 @@ func (c *Client) UploadFile(ctx context.Context, data []byte, fileName string) (
 	info := resp.Info[0]
 	ch := c.registerAttachWaiter("file", info.FileID)
 	defer c.removeAttachWaiter("file", info.FileID)
-	contentRange := fmt.Sprintf("0-%d/%d", len(data)-1, len(data))
-	if err := c.uploadBinary(ctx, info.URL, data, fileName, contentRange); err != nil {
+	// Without the "bytes" that videos have: that's how MAX's clients do it
+	contentRange := fmt.Sprintf("0-%d/%d", size-1, size)
+	if err := c.uploadBinary(ctx, info.URL, file, size, fileName, contentRange); err != nil {
 		return 0, fmt.Errorf("file upload failed: %w", err)
 	}
 	c.waitAttach(ctx, ch)
@@ -202,7 +247,7 @@ func (c *Client) UploadFile(ctx context.Context, data []byte, fileName string) (
 }
 
 // UploadVideo uploads a video and returns the video ID and token to use in VideoAttach.
-func (c *Client) UploadVideo(ctx context.Context, data []byte, fileName string) (Int, string, error) {
+func (c *Client) UploadVideo(ctx context.Context, file io.ReaderAt, size int64, fileName string) (Int, string, error) {
 	var resp struct {
 		Info []uploadInfo `json:"info"`
 	}
@@ -215,8 +260,8 @@ func (c *Client) UploadVideo(ctx context.Context, data []byte, fileName string) 
 	info := resp.Info[0]
 	ch := c.registerAttachWaiter("video", info.VideoID)
 	defer c.removeAttachWaiter("video", info.VideoID)
-	contentRange := fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data))
-	if err := c.uploadBinary(ctx, info.URL, data, fileName, contentRange); err != nil {
+	contentRange := fmt.Sprintf("bytes 0-%d/%d", size-1, size)
+	if err := c.uploadBinary(ctx, info.URL, file, size, fileName, contentRange); err != nil {
 		return 0, "", fmt.Errorf("video upload failed: %w", err)
 	}
 	c.waitAttach(ctx, ch)

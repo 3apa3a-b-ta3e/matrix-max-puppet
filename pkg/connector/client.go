@@ -61,10 +61,8 @@ type MaxClient struct {
 	runDone  chan struct{} // closed when the last started runLoop has ended
 	loggedIn atomic.Bool
 
-	chatCache     map[int64]*maxclient.Chat
-	chatCacheLock sync.RWMutex
-	userCache     map[int64]*maxclient.User
-	userCacheLock sync.RWMutex
+	chats cache[maxclient.Chat]
+	users cache[maxclient.User]
 
 	// subscribed contains the chats subscribed to on the current connection.
 	subscribed     map[int64]bool
@@ -82,20 +80,13 @@ type MaxClient struct {
 	// reactions contains the reactions that will be synced in a moment.
 	reactions reactionQueue
 
-	// recentEdits contains the messages edited from Matrix, to ignore the echoes of that.
-	recentEdits sync.Map // networkid.MessageID -> time.Time
-}
+	ownEdits ownEdits
+	// contacts are the IDs of the users in the account's address book.
+	contacts atomic.Pointer[[]int64]
+	// memberLists are the members of the groups that came without all of them.
+	memberLists cache[memberList]
 
-const editEchoWindow = time.Minute
-
-func (mc *MaxClient) markEditedFromMatrix(msgID networkid.MessageID) {
-	mc.recentEdits.Store(msgID, time.Now())
-}
-
-// isEditEcho returns true if the edit was recently made from Matrix.
-func (mc *MaxClient) isEditEcho(msgID networkid.MessageID) bool {
-	val, ok := mc.recentEdits.LoadAndDelete(msgID)
-	return ok && time.Since(val.(time.Time)) < editEchoWindow
+	profileLock sync.Mutex // for changes of the login's own name and phone number
 }
 
 var (
@@ -119,8 +110,6 @@ func newMaxClient(main *MaxConnector, login *bridgev2.UserLogin) *MaxClient {
 		userLogin: login,
 		log:       login.Log.With().Str("component", "max client").Logger(),
 		selfID:    selfID,
-		chatCache: make(map[int64]*maxclient.Chat),
-		userCache: make(map[int64]*maxclient.User),
 	}
 	mc.catchUps.Store(newCatchUps())
 	return mc
@@ -413,9 +402,14 @@ func (mc *MaxClient) connectOnce(ctx context.Context, events chan *maxclient.Fra
 
 	self := resp.Profile.Contact
 	mc.cacheUser(&self)
+	contacts := make([]int64, 0, len(resp.Contacts))
 	for _, contact := range resp.Contacts {
 		mc.cacheUser(contact)
+		if contact != nil && contact.ID != 0 && int64(contact.ID) != mc.selfID {
+			contacts = append(contacts, int64(contact.ID))
+		}
 	}
+	mc.contacts.Store(&contacts)
 	mc.updateRemoteProfile(ctx, &self)
 	needSave := false
 	// MAX may rotate the session token on login; the old one may stop working.
@@ -490,7 +484,10 @@ const syncMarkerInterval = 5 * time.Minute
 
 var errTooManyEvents = errors.New("too many events were waiting")
 
+// updateRemoteProfile takes over the name and phone number of the user's own account.
 func (mc *MaxClient) updateRemoteProfile(ctx context.Context, self *maxclient.User) {
+	mc.profileLock.Lock()
+	defer mc.profileLock.Unlock()
 	name := self.FullName()
 	phone := self.PhoneString()
 	changed := mc.userLogin.RemoteName != name ||
@@ -520,6 +517,7 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 	limit := mc.main.Config.ChatSyncLimit
 	oldest := int64(0) // when something last happened in the last chat of the list so far
 	known := make(map[int64]bool, len(initial))
+	statuses := make(map[string]int) // not documented, so the log says which ones there are
 	synced := 0
 	// Each page is queued before the next one is requested, to catch up on the chats before
 	// anything new happens in them.
@@ -529,6 +527,7 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 				continue
 			}
 			known[int64(chat.ID)] = true
+			statuses[chat.Status]++
 			added++
 			if t := int64(chat.LastEventTime); t > 0 && (oldest == 0 || t < oldest) {
 				oldest = t
@@ -562,7 +561,7 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 	}
 	// What was lost with an earlier connection, in chats that nothing has happened in since then
 	mc.unsynced.Range(func(key, _ any) bool {
-		if chat := mc.cachedChat(key.(int64)); chat != nil && !known[key.(int64)] {
+		if chat := mc.chats.get(key.(int64)); chat != nil && !known[key.(int64)] {
 			synced++
 			mc.queueSync(chat)
 		}
@@ -571,7 +570,7 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 	if ctx.Err() != nil || mc.getClient() != cli {
 		return false
 	}
-	mc.log.Debug().Bool("full", full).Int("chats", len(known)).Int("synced", synced).Msg("Queued the sync of the chats")
+	mc.log.Debug().Bool("full", full).Int("chats", len(known)).Int("synced", synced).Any("statuses", statuses).Msg("Queued the sync of the chats")
 	if ok && full {
 		mc.lastFullSync.Store(started.Unix())
 	}
@@ -635,13 +634,11 @@ func (mc *MaxClient) subscribeChats(ctx context.Context, cli *maxclient.Client, 
 
 // recentChats returns the known chats that are bridged, those first in which something happened last.
 func (mc *MaxClient) recentChats(limit int) (chats []*maxclient.Chat) {
-	mc.chatCacheLock.RLock()
-	for _, chat := range mc.chatCache {
+	for _, chat := range mc.chats.all() {
 		if chat.Type != maxclient.ChatTypeChannel || mc.main.Config.BridgeChannels {
 			chats = append(chats, chat)
 		}
 	}
-	mc.chatCacheLock.RUnlock()
 	slices.SortFunc(chats, func(a, b *maxclient.Chat) int { return cmp.Compare(b.LastEventTime, a.LastEventTime) })
 	return chats[:min(limit, len(chats))]
 }
@@ -728,65 +725,35 @@ func (mc *MaxClient) messageSender(msg *maxclient.Message, chat *maxclient.Chat)
 }
 
 func (mc *MaxClient) cacheChat(chat *maxclient.Chat) {
-	if chat == nil || chat.ID == 0 {
-		return
+	if chat != nil && chat.ID != 0 {
+		mc.chats.put(int64(chat.ID), chat)
 	}
-	mc.chatCacheLock.Lock()
-	mc.chatCache[int64(chat.ID)] = chat
-	mc.chatCacheLock.Unlock()
-}
-
-func (mc *MaxClient) cachedChat(chatID int64) *maxclient.Chat {
-	mc.chatCacheLock.RLock()
-	defer mc.chatCacheLock.RUnlock()
-	return mc.chatCache[chatID]
 }
 
 // getChat returns a chat from the cache, fetching it from MAX if necessary.
 func (mc *MaxClient) getChat(ctx context.Context, chatID int64) (*maxclient.Chat, error) {
-	if chat := mc.cachedChat(chatID); chat != nil {
-		return chat, nil
-	}
-	cli, err := mc.requireClient()
-	if err != nil {
-		return nil, err
-	}
-	chat, err := cli.GetChat(ctx, chatID)
-	if err != nil {
-		return nil, err
-	}
-	mc.cacheChat(chat)
-	return chat, nil
+	return mc.chats.getOrFetch(ctx, chatID, func(ctx context.Context) (*maxclient.Chat, error) {
+		cli, err := mc.requireClient()
+		if err != nil {
+			return nil, err
+		}
+		return cli.GetChat(ctx, chatID)
+	})
 }
 
 func (mc *MaxClient) cacheUser(user *maxclient.User) {
-	if user == nil || user.ID == 0 {
-		return
+	if user != nil && user.ID != 0 {
+		mc.users.put(int64(user.ID), user)
 	}
-	mc.userCacheLock.Lock()
-	mc.userCache[int64(user.ID)] = user
-	mc.userCacheLock.Unlock()
-}
-
-func (mc *MaxClient) cachedUser(userID int64) *maxclient.User {
-	mc.userCacheLock.RLock()
-	defer mc.userCacheLock.RUnlock()
-	return mc.userCache[userID]
 }
 
 // getUser returns a user from the cache, fetching it from MAX if necessary.
 func (mc *MaxClient) getUser(ctx context.Context, userID int64) (*maxclient.User, error) {
-	if user := mc.cachedUser(userID); user != nil {
-		return user, nil
-	}
-	cli, err := mc.requireClient()
-	if err != nil {
-		return nil, err
-	}
-	user, err := cli.GetContact(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	mc.cacheUser(user)
-	return user, nil
+	return mc.users.getOrFetch(ctx, userID, func(ctx context.Context) (*maxclient.User, error) {
+		cli, err := mc.requireClient()
+		if err != nil {
+			return nil, err
+		}
+		return cli.GetContact(ctx, userID)
+	})
 }

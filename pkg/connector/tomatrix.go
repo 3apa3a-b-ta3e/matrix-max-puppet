@@ -8,10 +8,13 @@
 package connector
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"mime"
 	"net/http"
 	"path"
@@ -187,7 +190,6 @@ func formatToMatrix(text string, elements []maxclient.Element, matrixUser func(u
 	}
 	units := utf16.Encode([]rune(text))
 	n := len(units)
-	boundaries := []int{0, n}
 	var valid []maxclient.Element
 	for _, el := range elements {
 		start, end := el.From, el.From+el.Length
@@ -200,46 +202,98 @@ func formatToMatrix(text string, elements []maxclient.Element, matrixUser func(u
 			content.Mentions.Add(matrixUser(int64(el.EntityID)))
 		}
 		valid = append(valid, el)
-		boundaries = append(boundaries, start, end)
 	}
 	if len(valid) == 0 {
 		return content
 	}
-	slices.Sort(boundaries)
-	boundaries = slices.Compact(boundaries)
-
 	var buf strings.Builder
-	for i := 0; i+1 < len(boundaries); i++ {
-		start, end := boundaries[i], boundaries[i+1]
-		segment := string(utf16.Decode(units[start:end]))
-		var active []maxclient.Element
-		for _, el := range valid {
-			if el.From <= start && el.From+el.Length >= end {
-				active = append(active, el)
-			}
-		}
-		inCode := slices.ContainsFunc(active, func(el maxclient.Element) bool { return el.Type == maxclient.ElementCode })
-		escaped := html.EscapeString(segment)
-		if !inCode {
-			escaped = strings.ReplaceAll(escaped, "\n", "<br>")
-		}
-		// Wrap each segment separately, which keeps the HTML valid even with overlapping ranges.
-		var open, closeTags []string
-		for _, el := range active {
-			o, c := elementTags(el, matrixUser)
-			if o == "" {
-				continue
-			}
-			open = append(open, o)
-			closeTags = append([]string{c}, closeTags...)
-		}
-		buf.WriteString(strings.Join(open, ""))
-		buf.WriteString(escaped)
-		buf.WriteString(strings.Join(closeTags, ""))
-	}
+	writeElements(&buf, units, 0, n, splitAtBlocks(valid), false, matrixUser)
 	content.Format = event.FormatHTML
 	content.FormattedBody = buf.String()
 	return content
+}
+
+func isBlock(el maxclient.Element) bool {
+	return el.Type == maxclient.ElementCode || el.Type == maxclient.ElementQuote
+}
+
+// cut divides an element at a position inside it.
+func cut(el maxclient.Element, at int) (before, after maxclient.Element) {
+	before, after = el, el
+	before.Length = at - el.From
+	after.From, after.Length = at, el.From+el.Length-at
+	return before, after
+}
+
+// splitAtBlocks divides inline elements where a code block or quote begins or ends, so that blocks are never
+// inside them, and sorts all elements in the order in which they're opened.
+func splitAtBlocks(elements []maxclient.Element) (split []maxclient.Element) {
+	var borders []int
+	for _, el := range elements {
+		if isBlock(el) {
+			borders = append(borders, el.From, el.From+el.Length)
+		}
+	}
+	slices.Sort(borders)
+	for _, el := range elements {
+		for _, at := range borders {
+			if !isBlock(el) && el.From < at && at < el.From+el.Length {
+				var before maxclient.Element
+				before, el = cut(el, at)
+				split = append(split, before)
+			}
+		}
+		split = append(split, el)
+	}
+	slices.SortStableFunc(split, compareElements)
+	return split
+}
+
+// compareElements puts what begins earlier first, then blocks, then what's longer.
+func compareElements(a, b maxclient.Element) int {
+	block := func(el maxclient.Element) int {
+		if isBlock(el) {
+			return 0
+		}
+		return 1
+	}
+	return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(block(a), block(b)), cmp.Compare(b.Length, a.Length))
+}
+
+// writeElements writes the text from start to end as HTML. The elements are inside of that, and sorted.
+// Those that overlap without one being inside the other are divided, as HTML can only nest them.
+func writeElements(buf *strings.Builder, units []uint16, start, end int, elements []maxclient.Element, inCode bool, matrixUser func(userID int64) id.UserID) {
+	writeText := func(until int) {
+		text := html.EscapeString(string(utf16.Decode(units[start:until])))
+		if !inCode {
+			text = strings.ReplaceAll(text, "\n", "<br>")
+		}
+		buf.WriteString(text)
+	}
+	for len(elements) > 0 {
+		el := elements[0]
+		elEnd := el.From + el.Length
+		var inside, rest []maxclient.Element
+		for _, other := range elements[1:] {
+			switch {
+			case other.From >= elEnd:
+				rest = append(rest, other)
+			case other.From+other.Length > elEnd:
+				before, after := cut(other, elEnd)
+				inside, rest = append(inside, before), append(rest, after)
+			default:
+				inside = append(inside, other)
+			}
+		}
+		slices.SortStableFunc(rest, compareElements)
+		writeText(el.From)
+		opening, closing := elementTags(el, matrixUser)
+		buf.WriteString(opening)
+		writeElements(buf, units, el.From, elEnd, inside, inCode || el.Type == maxclient.ElementCode, matrixUser)
+		buf.WriteString(closing)
+		start, elements = elEnd, rest
+	}
+	writeText(end)
 }
 
 func elementTags(el maxclient.Element, matrixUser func(userID int64) id.UserID) (string, string) {
@@ -279,18 +333,26 @@ func (mc *MaxClient) downloadAndUpload(
 	if err != nil {
 		return nil, err
 	}
-	data, respMime, err := cli.Download(ctx, mediaURL, mc.main.mediaSizeLimit())
+	release, err := mc.main.fromMAX.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
+	media, err := cli.OpenMedia(ctx, mediaURL, mc.main.mediaSizeLimit())
+	if err != nil {
+		return nil, err
+	}
+	defer media.Body.Close()
+	reader := bufio.NewReader(media.Body)
 	if mimeType == "" || mimeType == "application/octet-stream" {
-		mimeType = strings.Split(respMime, ";")[0]
+		mimeType = strings.Split(media.ContentType, ";")[0]
 	}
 	if mimeType == "" || mimeType == "application/octet-stream" {
 		if byExt := mime.TypeByExtension(path.Ext(fileName)); byExt != "" {
 			mimeType = byExt
 		} else {
-			mimeType = http.DetectContentType(data)
+			start, _ := reader.Peek(512) // an error comes back with the next read
+			mimeType = http.DetectContentType(start)
 		}
 	}
 	if path.Ext(fileName) == "" {
@@ -298,10 +360,17 @@ func (mc *MaxClient) downloadAndUpload(
 			fileName += exts[0]
 		}
 	}
-	size := len(data)
-	mxc, file, err := intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
+	// Goes through a temporary file, unless it's smaller than matrix.upload_file_threshold
+	var size int64
+	mxc, file, err := intent.UploadMediaStream(ctx, portal.MXID, media.Size, false, func(dest io.Writer) (*bridgev2.FileStreamResult, error) {
+		var err error
+		if size, err = io.Copy(dest, reader); err != nil {
+			return nil, fmt.Errorf("failed to download media: %w", err)
+		}
+		return &bridgev2.FileStreamResult{FileName: fileName, MimeType: mimeType}, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to upload media to Matrix: %w", err)
+		return nil, fmt.Errorf("failed to copy media to Matrix: %w", err)
 	}
 	content := &event.MessageEventContent{
 		MsgType:  msgType,
@@ -309,7 +378,7 @@ func (mc *MaxClient) downloadAndUpload(
 		FileName: fileName,
 		Info: &event.FileInfo{
 			MimeType: mimeType,
-			Size:     size,
+			Size:     int(size),
 		},
 	}
 	if file != nil {

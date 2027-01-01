@@ -9,6 +9,10 @@ package connector
 
 import (
 	"fmt"
+	"html"
+	"math/rand/v2"
+	"regexp"
+	"strings"
 	"testing"
 
 	"maunium.net/go/mautrix/event"
@@ -16,6 +20,49 @@ import (
 
 	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
+
+// Whatever the elements are, the text stays as it is, and every tag is closed in the right order.
+func TestFormatAnyElements(t *testing.T) {
+	types := []string{maxclient.ElementStrong, maxclient.ElementEmphasized, maxclient.ElementUnderline, maxclient.ElementCode,
+		maxclient.ElementQuote, maxclient.ElementLink, maxclient.ElementUserMention, "NEW"}
+	const text = "a😀b\nc<d>&e fgh"
+	tag := regexp.MustCompile(`<(/?)([a-z]+)[^>]*>`)
+	random := rand.New(rand.NewPCG(1, 2))
+	for range 20000 {
+		elements := make([]maxclient.Element, random.IntN(7))
+		for i := range elements {
+			elements[i] = maxclient.Element{Type: types[random.IntN(len(types))], From: random.IntN(18) - 1, Length: random.IntN(18),
+				EntityID: 45, Attributes: &maxclient.ElementAttributes{URL: "https://max.ru/?a&b"}}
+		}
+		formatted := formatToMatrix(text, elements, func(int64) id.UserID { return "@max_45:k" }).FormattedBody
+		if formatted == "" {
+			continue
+		}
+		var open []string
+		for _, match := range tag.FindAllStringSubmatch(strings.ReplaceAll(formatted, "<br>", "\n"), -1) {
+			name := match[2]
+			switch {
+			case match[1] == "":
+				if name == "blockquote" || name == "pre" {
+					for _, outer := range open {
+						if outer != "blockquote" && outer != "pre" && outer != "code" {
+							t.Fatalf("a block inside <%s>: %s", outer, formatted)
+						}
+					}
+				}
+				open = append(open, name)
+			case len(open) == 0 || open[len(open)-1] != name:
+				t.Fatalf("</%s> closes %v: %s", name, open, formatted)
+			default:
+				open = open[:len(open)-1]
+			}
+		}
+		plain := html.UnescapeString(tag.ReplaceAllString(strings.ReplaceAll(formatted, "<br>", "\n"), ""))
+		if len(open) > 0 || strings.ReplaceAll(plain, "\ufffd", "") != text && !strings.Contains(plain, "\ufffd") {
+			t.Fatalf("%v: %s", elements, formatted)
+		}
+	}
+}
 
 func TestFormatToMatrix(t *testing.T) {
 	tests := []struct {
@@ -45,7 +92,64 @@ func TestFormatToMatrix(t *testing.T) {
 				{Type: maxclient.ElementStrong, From: 0, Length: 4},
 				{Type: maxclient.ElementEmphasized, From: 2, Length: 4},
 			},
-			"<strong>ab</strong><strong><em>cd</em></strong><em>ef</em>",
+			"<strong>ab<em>cd</em></strong><em>ef</em>",
+		},
+		{
+			"bold in a quote",
+			"ab cd\nef gh",
+			[]maxclient.Element{
+				{Type: maxclient.ElementStrong, From: 3, Length: 2},
+				{Type: maxclient.ElementQuote, From: 0, Length: 8},
+			},
+			"<blockquote>ab <strong>cd</strong><br>ef</blockquote> gh",
+		},
+		{
+			"a quote inside something bold",
+			"ab cd ef",
+			[]maxclient.Element{
+				{Type: maxclient.ElementStrong, From: 0, Length: 8},
+				{Type: maxclient.ElementQuote, From: 3, Length: 2},
+			},
+			"<strong>ab </strong><blockquote><strong>cd</strong></blockquote><strong> ef</strong>",
+		},
+		{
+			"something that begins before a code block and ends in it",
+			"a b\nc d",
+			[]maxclient.Element{
+				{Type: maxclient.ElementEmphasized, From: 0, Length: 4},
+				{Type: maxclient.ElementCode, From: 2, Length: 5},
+			},
+			"<em>a </em><pre><code><em>b\n</em>c d</code></pre>",
+		},
+		{
+			"a link with formatting stays one link",
+			"see my site",
+			[]maxclient.Element{
+				{Type: maxclient.ElementUnderline, From: 7, Length: 4},
+				{Type: maxclient.ElementStrong, From: 4, Length: 2},
+				{Type: maxclient.ElementLink, From: 4, Length: 7, Attributes: &maxclient.ElementAttributes{URL: "https://max.ru"}},
+			},
+			`see <a href="https://max.ru"><strong>my</strong> <u>site</u></a>`,
+		},
+		{
+			"three that overlap",
+			"abcdef",
+			[]maxclient.Element{
+				{Type: maxclient.ElementStrong, From: 0, Length: 3},
+				{Type: maxclient.ElementEmphasized, From: 1, Length: 4},
+				{Type: maxclient.ElementUnderline, From: 2, Length: 4},
+			},
+			"<strong>a<em>b<u>c</u></em></strong><u><em>de</em>f</u>",
+		},
+		{
+			"the same range, and a type that isn't known",
+			"ab",
+			[]maxclient.Element{
+				{Type: maxclient.ElementStrong, From: 0, Length: 2},
+				{Type: "NEW", From: 0, Length: 1},
+				{Type: maxclient.ElementCode, From: 0, Length: 2},
+			},
+			"<pre><code><strong>ab</strong></code></pre>",
 		},
 		{
 			"mention",

@@ -17,12 +17,19 @@ the database any more, so make a backup first.
 - Messages missed while disconnected are caught up on in all chats, with a notice if some are missing.
 - HTTP and SOCKS5 proxies for everything, also for phone logins and media.
 - A health check in the image, and a Russian README.
+- All members of large groups, up to `max_member_sync`, and not only those that MAX sends along.
+- Chats marked as unread in MAX, and changes of your own name there.
+- The log says what events look like that the bridge doesn't know, without their contents.
+- `start-chat` takes Russian mobile numbers without `+7`. Clients can show the MAX address book.
 
 **Changed**
 - After a reconnect, only the chats in which something has happened are synced. Pauses are random, and
   several logins don't connect at the same moment.
 - `app_version` and `user_agent` are empty in the config by default. The former default values are
   ignored, so that the built-in ones are used.
+- Large files go through temporary files instead of memory, at most four at a time in each direction.
+- Settings under `network.connection` that can't work stop the start with a clear message. That includes
+  `ping_interval_seconds` under 5 or over 300.
 - After a rate limit or an unknown error the session is kept, and the login is tried again later.
 - The Go module is `github.com/3apa3a-b-ta3e/matrix-max-puppet`.
 
@@ -30,6 +37,12 @@ the database any more, so make a backup first.
 - Messages from different chats with the same ID were mixed up.
 - Events of a chat could be handled in the wrong order, and many reactions caused as many requests.
 - Edits fetched and sent the same media again.
+- The size limit only applied to files from Matrix if the client gave their size correctly. Empty files
+  are refused now.
+- An edit on the phone within a minute after one in Matrix could be ignored.
+- Reading an older message could mark the newer ones as read in MAX.
+- Code blocks, quotes and links with formatting inside came apart into several.
+- The contact list had everyone the bridge had heard of.
 - Files on MAX's servers with Russian certificates couldn't be downloaded.
 - Data from MAX could make the bridge use any amount of memory; now there are limits.
 - Tokens, phone numbers and passwords could get into the log.

@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/variationselector"
@@ -74,7 +76,7 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		sent, err = cli.SendMessage(ctx, params)
 	}
 	if err != nil {
-		return nil, err
+		return nil, explainLength(err, params.Text)
 	}
 	mc.noteMissed(ctx, msg.Portal, chatID)
 	timestamp := time.UnixMilli(int64(sent.Time))
@@ -121,6 +123,18 @@ func (mc *MaxClient) maxUsers(ctx context.Context, portal *bridgev2.Portal) func
 		}
 		return 0
 	}
+}
+
+// explainLength adds to an error from MAX that the text is longer than it should be, which MAX's own errors
+// don't say clearly. Such a text is sent nevertheless, as MAX may allow more one day.
+func explainLength(err error, text string) error {
+	var apiErr *maxclient.Error
+	length := len(utf16.Encode([]rune(text)))
+	if length <= maxTextLength || !errors.As(err, &apiErr) || apiErr.IsRateLimit() {
+		return err
+	}
+	return bridgev2.WrapErrorInStatus(fmt.Errorf("MAX didn't take the message, which is probably too long (%d of %d characters): %w", length, maxTextLength, err)).
+		WithErrorAsMessage().WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusUnsupported)
 }
 
 // withoutMentions returns the elements without the mentions, and true if there are any and MAX has refused
@@ -174,44 +188,70 @@ func locationText(content *event.MessageEventContent) string {
 
 func (mc *MaxClient) uploadMatrixMedia(ctx context.Context, cli *maxclient.Client, content *event.MessageEventContent) (maxclient.SendAttach, error) {
 	if content.Info != nil && content.Info.Size > 0 && int64(content.Info.Size) > mc.main.mediaSizeLimit() {
-		return nil, fmt.Errorf("file is too large (%d bytes)", content.Info.Size)
+		return nil, fmt.Errorf("%w: %d bytes, of %d allowed", bridgev2.ErrMediaTooLarge, content.Info.Size, mc.main.mediaSizeLimit())
 	}
 	uri := content.URL
 	if content.File != nil {
 		uri = content.File.URL
 	}
-	data, err := mc.main.Bridge.Bot.DownloadMedia(ctx, uri, content.File)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
-	}
 	fileName := content.GetFileName()
 	if fileName == "" {
 		fileName = "file"
+	}
+	release, err := mc.main.fromMatrix.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	var attach maxclient.SendAttach
+	err = mc.main.Bridge.Bot.DownloadMediaToFile(ctx, uri, content.File, false, func(file *os.File) (err error) {
+		attach, err = mc.uploadToMAX(ctx, cli, content, file, fileName)
+		return err
+	})
+	var uploadErr bridgev2.CallbackError
+	if errors.As(err, &uploadErr) {
+		return nil, uploadErr.Wrapped
+	} else if err != nil {
+		return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
+	}
+	return attach, nil
+}
+
+func (mc *MaxClient) uploadToMAX(ctx context.Context, cli *maxclient.Client, content *event.MessageEventContent, file *os.File, fileName string) (maxclient.SendAttach, error) {
+	stat, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := stat.Size()
+	if limit := mc.main.mediaSizeLimit(); size > limit { // whatever info.size says
+		return nil, fmt.Errorf("%w: %d bytes, of %d allowed", bridgev2.ErrMediaTooLarge, size, limit)
 	}
 	mimeType := ""
 	if content.Info != nil {
 		mimeType = content.Info.MimeType
 	}
 	if mimeType == "" {
-		mimeType = http.DetectContentType(data)
+		start := make([]byte, 512)
+		n, _ := file.ReadAt(start, 0)
+		mimeType = http.DetectContentType(start[:n])
 	}
 
 	switch {
 	case content.MsgType == event.MsgImage && mimeType != "image/gif":
-		token, err := cli.UploadPhoto(ctx, data, fileName, mimeType)
+		token, err := cli.UploadPhoto(ctx, file, size, fileName, mimeType)
 		if err != nil {
 			return nil, err
 		}
 		return maxclient.PhotoAttach(token), nil
 	case content.MsgType == event.MsgVideo:
-		videoID, token, err := cli.UploadVideo(ctx, data, fileName)
+		videoID, token, err := cli.UploadVideo(ctx, file, size, fileName)
 		if err != nil {
 			return nil, err
 		}
 		return maxclient.VideoAttach(videoID, token), nil
 	default:
 		// GIFs, audio and other files are sent as documents to preserve them as-is.
-		fileID, err := cli.UploadFile(ctx, data, fileName)
+		fileID, err := cli.UploadFile(ctx, file, size, fileName)
 		if err != nil {
 			return nil, err
 		}
@@ -242,13 +282,14 @@ func (mc *MaxClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixE
 	if text == "" && !isMedia {
 		return fmt.Errorf("empty message")
 	}
-	mc.markEditedFromMatrix(makeMessageID(chatID, msgID))
+	failed := mc.ownEdits.expect(makeMessageID(chatID, msgID), text)
 	edited, err := cli.EditMessage(ctx, chatID, msgID, text, elements, isMedia)
 	if plain, ok := withoutMentions(ctx, err, elements); ok {
 		edited, err = cli.EditMessage(ctx, chatID, msgID, text, plain, isMedia)
 	}
 	if err != nil {
-		return err
+		failed()
+		return explainLength(err, text)
 	}
 	if isMedia && edited != nil && edited.ID != 0 && len(edited.Attaches) == 0 {
 		zerolog.Ctx(ctx).Warn().Int64("message_id", msgID).Msg("MAX's answer to an edited caption has no media: it may have been removed")
@@ -348,7 +389,15 @@ func (mc *MaxClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return err
 	}
-	return cli.MarkRead(ctx, chatID, msgID)
+	// MAX takes a time as well: with the current one, the messages after this one could become read too
+	mark := time.Now()
+	last, err := mc.main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, mark)
+	if err != nil {
+		return err
+	} else if last != nil && last.ID != target.ID && !target.Timestamp.IsZero() {
+		mark = target.Timestamp
+	}
+	return cli.MarkRead(ctx, chatID, msgID, mark)
 }
 
 func (mc *MaxClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.MatrixTyping) error {

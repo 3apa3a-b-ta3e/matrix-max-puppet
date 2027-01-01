@@ -104,7 +104,7 @@ func TestErrorsHaveNoSecrets(t *testing.T) {
 	defer badRedirect.Close()
 	_, _, err = cli.Download(ctx, badRedirect.URL, 100)
 	check("invalid redirect", err)
-	check("upload", cli.uploadBinary(ctx, link, []byte("x"), "a.txt", ""))
+	check("upload", cli.uploadBinary(ctx, link, strings.NewReader("x"), 1, "a.txt", ""))
 	var num Int
 	check("number", json.Unmarshal([]byte(`"+7SECRET"`), &num))
 }

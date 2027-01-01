@@ -10,7 +10,9 @@ package connector
 import (
 	_ "embed"
 	"fmt"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -55,8 +57,8 @@ func (mc *MaxConnector) ValidateConfig() error {
 	if err != nil {
 		return fmt.Errorf("failed to parse displayname template: %w", err)
 	}
-	if _, err = maxclient.ParseProxy(mc.Config.Connection.Proxy); err != nil {
-		return fmt.Errorf("network.connection.proxy: %w", err)
+	if err = mc.Config.Connection.validate(); err != nil {
+		return fmt.Errorf("network.connection.%w", err)
 	}
 	if path := mc.Config.Connection.FingerprintsFile; path != "" {
 		data, err := os.ReadFile(path)
@@ -72,6 +74,37 @@ func (mc *MaxConnector) ValidateConfig() error {
 	}
 	return nil
 }
+
+func (c *ConnectionConfig) validate() error {
+	if _, err := maxclient.ParseProxy(c.Proxy); err != nil {
+		return fmt.Errorf("proxy: %w", err)
+	}
+	for _, address := range []struct{ name, value, schemes string }{
+		{"websocket_url", c.WebSocketURL, "wss ws"},
+		{"origin", c.Origin, "https http"},
+	} {
+		if address.value == "" {
+			continue // the built-in one
+		}
+		u, err := url.Parse(address.value)
+		if err != nil || u.Host == "" || !slices.Contains(strings.Fields(address.schemes), u.Scheme) {
+			return fmt.Errorf("%s: %q isn't an address that starts with %s://", address.name, address.value, strings.Fields(address.schemes)[0])
+		}
+	}
+	// A system without time zone data doesn't know any
+	if _, err := time.LoadLocation("Europe/Moscow"); err == nil && c.Timezone != "" {
+		if _, err = time.LoadLocation(c.Timezone); err != nil {
+			return fmt.Errorf("timezone: %q isn't a time zone like Europe/Moscow", c.Timezone)
+		}
+	}
+	if s := c.PingIntervalSeconds; s != 0 && (s < minPingInterval || s > maxPingInterval) {
+		return fmt.Errorf("ping_interval_seconds: %d isn't between %d and %d", s, minPingInterval, maxPingInterval)
+	}
+	return nil
+}
+
+// MAX closes connections on which nothing happens.
+const minPingInterval, maxPingInterval = 5, 300
 
 type displaynameParams struct {
 	FullName  string
