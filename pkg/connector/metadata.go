@@ -9,13 +9,14 @@ package connector
 
 import (
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/event"
 )
 
 func (mc *MaxConnector) GetDBMetaTypes() database.MetaTypes {
 	return database.MetaTypes{
 		Portal:    func() any { return &PortalMetadata{} },
 		Ghost:     nil,
-		Message:   nil,
+		Message:   func() any { return &MessageMetadata{} },
 		Reaction:  nil,
 		UserLogin: func() any { return &UserLoginMetadata{} },
 	}
@@ -33,8 +34,27 @@ type UserLoginMetadata struct {
 	// required for phone/SMS logins.
 	Mobile bool   `json:"mobile,omitempty"`
 	Phone  string `json:"phone,omitempty"`
-	// ChatsSync is the server time of the last successful login, used for incremental sync.
+	// ChatsSync is the server time (unix ms) up to which the bridge has received what happened in
+	// all chats. What is newer is caught up on after the next login.
 	ChatsSync int64 `json:"chats_sync,omitempty"`
+}
+
+// MessageMetadata is stored with each part of a message in the message table.
+type MessageMetadata struct {
+	// Attach identifies the MAX attachment the part was made from (see attachKey), "" if there's none.
+	Attach string `json:"attach,omitempty"`
+	// Media is what was sent to Matrix for the attachment, without the caption. An edit in MAX uses it
+	// again. It's nil if the media couldn't be bridged.
+	Media *event.MessageEventContent `json:"media,omitempty"`
+	// Caption is true if the text of the message is in the caption of this part.
+	Caption bool `json:"caption,omitempty"`
+}
+
+func messageMeta(msg *database.Message) *MessageMetadata {
+	if meta, ok := msg.Metadata.(*MessageMetadata); ok && meta != nil {
+		return meta
+	}
+	return &MessageMetadata{}
 }
 
 // PortalMetadata is stored in the portal table.

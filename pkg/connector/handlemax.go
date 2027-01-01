@@ -22,64 +22,71 @@ import (
 	"matrix-max-puppet/pkg/maxclient"
 )
 
-// eventLoop processes server events in order, outside of the WebSocket read loop,
-// so that event handlers can make requests without deadlocking.
-func (mc *MaxClient) eventLoop(ctx context.Context, events <-chan *maxclient.Frame) {
+// eventLoop takes server events from the connection, outside of its read loop. The events of each
+// chat are then handled in order.
+func (mc *MaxClient) eventLoop(ctx context.Context, events <-chan *maxclient.Frame, queues *chatQueues) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case frame := <-events:
-			mc.handleFrame(ctx, frame)
+			mc.handleFrame(ctx, frame, queues)
 		}
 	}
 }
 
-func (mc *MaxClient) handleFrame(ctx context.Context, frame *maxclient.Frame) {
-	defer func() {
+func (mc *MaxClient) handleFrame(ctx context.Context, frame *maxclient.Frame, queues *chatQueues) {
+	logPanic := func() {
 		if r := recover(); r != nil {
 			mc.log.Error().Any("panic", r).Int("opcode", int(frame.Opcode)).Msg("Panic while handling MAX event")
 		}
-	}()
+	}
+	defer logPanic()
 	log := mc.log.With().Int("opcode", int(frame.Opcode)).Logger()
 	ctx = log.WithContext(ctx)
+	inChat := func(chatID maxclient.Int, do func(ctx context.Context)) {
+		queues.add(int64(chatID), func(ctx context.Context) {
+			defer logPanic()
+			do(log.WithContext(ctx))
+		})
+	}
 	var err error
 	switch frame.Opcode {
 	case maxclient.OpNotifMessage, maxclient.OpMsgEdit:
 		var msg *maxclient.Message
 		msg, err = maxclient.ParseMessageEvent(frame.Payload)
-		if err == nil {
-			mc.handleMessage(ctx, msg)
+		if err == nil && msg != nil {
+			inChat(msg.ChatID, func(ctx context.Context) { mc.handleMessage(ctx, msg) })
 		}
 	case maxclient.OpNotifMsgDelete:
 		var evt maxclient.MessageDeleteEvent
 		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
-			mc.handleDelete(ctx, &evt)
+			inChat(evt.ChatID, func(ctx context.Context) { mc.handleDelete(ctx, &evt) })
 		}
 	case maxclient.OpNotifTyping:
 		var evt maxclient.TypingEvent
 		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
-			mc.handleTyping(ctx, &evt)
+			inChat(evt.ChatID, func(ctx context.Context) { mc.handleTyping(ctx, &evt) })
 		}
 	case maxclient.OpNotifMark:
 		var evt maxclient.MarkEvent
 		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
-			mc.handleMark(ctx, &evt)
+			inChat(evt.ChatID, func(ctx context.Context) { mc.handleMark(ctx, &evt) })
 		}
 	case maxclient.OpNotifReactionsChanged, maxclient.OpNotifYouReacted:
 		var evt maxclient.ReactionEvent
 		if err = json.Unmarshal(frame.Payload, &evt); err == nil {
-			mc.handleReaction(ctx, &evt, frame.Opcode == maxclient.OpNotifYouReacted)
+			mc.handleReaction(ctx, &evt, frame.Opcode == maxclient.OpNotifYouReacted, queues)
 		}
 	case maxclient.OpNotifChat:
 		var evt maxclient.ChatEvent
 		if err = json.Unmarshal(frame.Payload, &evt); err == nil && evt.Chat != nil {
-			mc.handleChatUpdate(ctx, evt.Chat)
+			inChat(evt.Chat.ID, func(ctx context.Context) { mc.handleChatUpdate(ctx, evt.Chat, queues) })
 		}
 	case maxclient.OpNotifContact:
 		var evt maxclient.ContactEvent
 		if err = json.Unmarshal(frame.Payload, &evt); err == nil && evt.Contact != nil {
-			mc.handleContactUpdate(ctx, evt.Contact)
+			inChat(0, func(ctx context.Context) { mc.handleContactUpdate(ctx, evt.Contact) })
 		}
 	case maxclient.OpNotifAttach, maxclient.OpNotifPresence, maxclient.OpNotifConfig:
 		// Upload notifications are handled inside maxclient, presence is not bridged.
@@ -282,7 +289,7 @@ type reactionUpdate struct {
 }
 
 // handleReaction handles NOTIF_MSG_REACTIONS_CHANGED and NOTIF_MSG_YOU_REACTED.
-func (mc *MaxClient) handleReaction(ctx context.Context, evt *maxclient.ReactionEvent, isOwn bool) {
+func (mc *MaxClient) handleReaction(ctx context.Context, evt *maxclient.ReactionEvent, isOwn bool, queues *chatQueues) {
 	evt.Normalize()
 	upd := &reactionUpdate{
 		chatID:        int64(evt.ChatID),
@@ -298,16 +305,44 @@ func (mc *MaxClient) handleReaction(ctx context.Context, evt *maxclient.Reaction
 			upd.ownKnown = true
 		}
 	}
-	mc.syncReactions(ctx, upd)
+	mc.queueReactionSync(ctx, upd, queues)
+}
+
+// merge adds what a later update knows.
+func (upd *reactionUpdate) merge(later *reactionUpdate) {
+	upd.source = later.source
+	if later.countersKnown {
+		upd.counters, upd.countersKnown = later.counters, true
+	}
+	if later.ownKnown {
+		upd.ownReaction, upd.ownKnown = later.ownReaction, true
+	}
+}
+
+// queueReactionSync syncs the reactions on a message after a short while, once for all updates until
+// then.
+func (mc *MaxClient) queueReactionSync(ctx context.Context, upd *reactionUpdate, queues *chatQueues) {
+	if upd.chatID == 0 || upd.msgID == 0 || !mc.reactions.add(upd) {
+		return
+	}
+	log := zerolog.Ctx(ctx)
+	time.AfterFunc(reactionDelay, func() {
+		upd := mc.reactions.take(upd.chatID, upd.msgID)
+		queues.add(upd.chatID, func(ctx context.Context) {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Error().Any("panic", r).Msg("Panic while syncing MAX reactions")
+				}
+			}()
+			mc.syncReactions(log.WithContext(ctx), upd)
+		})
+	})
 }
 
 // syncReactions syncs the reactions on a message to Matrix. Pushes only carry
 // counters (and our own reaction), so the per-user list is fetched.
 func (mc *MaxClient) syncReactions(ctx context.Context, upd *reactionUpdate) {
 	chatID, msgID := upd.chatID, upd.msgID
-	if chatID == 0 || msgID == 0 {
-		return
-	}
 	chat, _ := mc.getChat(ctx, chatID)
 	chatType := ""
 	if chat != nil {
@@ -418,7 +453,7 @@ func (mc *MaxClient) syncReactions(ctx context.Context, upd *reactionUpdate) {
 
 const maxReactionFetch = 100
 
-func (mc *MaxClient) handleChatUpdate(ctx context.Context, chat *maxclient.Chat) {
+func (mc *MaxClient) handleChatUpdate(ctx context.Context, chat *maxclient.Chat, queues *chatQueues) {
 	prev := mc.cachedChat(int64(chat.ID))
 	existed := prev != nil
 	mc.cacheChat(chat)
@@ -434,19 +469,12 @@ func (mc *MaxClient) handleChatUpdate(ctx context.Context, chat *maxclient.Chat)
 	// so only a change means a new reaction.
 	if chat.LastReactedMessageID != 0 && chat.LastReaction != "" &&
 		(prev == nil || prev.LastReactedMessageID != chat.LastReactedMessageID || prev.LastReaction != chat.LastReaction) {
-		mc.syncReactions(ctx, &reactionUpdate{
+		mc.queueReactionSync(ctx, &reactionUpdate{
 			chatID: int64(chat.ID),
 			msgID:  int64(chat.LastReactedMessageID),
 			source: "chat_update",
-		})
+		}, queues)
 	}
-}
-
-func (mc *MaxClient) chatTypeCached(chatID int64) (string, bool) {
-	if chat := mc.cachedChat(chatID); chat != nil {
-		return chat.Type, true
-	}
-	return "", false
 }
 
 func (mc *MaxClient) handleContactUpdate(ctx context.Context, user *maxclient.User) {

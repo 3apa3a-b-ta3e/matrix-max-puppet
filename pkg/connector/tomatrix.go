@@ -22,7 +22,6 @@ import (
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 
@@ -30,6 +29,13 @@ import (
 )
 
 func (mc *MaxClient) convertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg *maxclient.Message) (*bridgev2.ConvertedMessage, error) {
+	return mc.convertMessageWith(ctx, portal, intent, msg, nil)
+}
+
+// convertMessageWith is convertMessage with the media that is in the room already, by attachKey.
+func (mc *MaxClient) convertMessageWith(
+	ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg *maxclient.Message, known map[string]*MessageMetadata,
+) (*bridgev2.ConvertedMessage, error) {
 	cm := &bridgev2.ConvertedMessage{}
 	text, elements, attaches := msg.Text, msg.Elements, msg.Attaches
 	var forwardHeader string
@@ -66,7 +72,11 @@ func (mc *MaxClient) convertMessage(ctx context.Context, portal *bridgev2.Portal
 	var mediaParts []*bridgev2.ConvertedMessagePart
 	var extraText []string
 	for i := range attaches {
-		part, extra := mc.convertAttach(ctx, portal, intent, msg, &attaches[i], text)
+		part, extra := knownMediaPart(&attaches[i], known), ""
+		if part == nil {
+			part, extra = mc.convertAttach(ctx, portal, intent, msg, &attaches[i], text)
+			noteMedia(part, &attaches[i])
+		}
 		if part != nil {
 			mediaParts = append(mediaParts, part)
 		}
@@ -82,13 +92,7 @@ func (mc *MaxClient) convertMessage(ctx context.Context, portal *bridgev2.Portal
 	switch {
 	case len(mediaParts) == 1 && hasText && isCaptionable(mediaParts[0]):
 		// Single attachment with text: send as a captioned media message.
-		content := mediaParts[0].Content
-		if content.FileName == "" {
-			content.FileName = content.Body
-		}
-		content.Body = textContent.Body
-		content.Format = textContent.Format
-		content.FormattedBody = textContent.FormattedBody
+		setCaption(mediaParts[0], textContent)
 		cm.Parts = mediaParts
 	default:
 		if hasText {
@@ -125,36 +129,6 @@ func isCaptionable(part *bridgev2.ConvertedMessagePart) bool {
 		return part.Content.URL != "" || part.Content.File != nil
 	}
 	return false
-}
-
-func (mc *MaxClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, msg *maxclient.Message) (*bridgev2.ConvertedEdit, error) {
-	converted, err := mc.convertMessage(ctx, portal, intent, msg)
-	if err != nil {
-		return nil, err
-	}
-	edit := &bridgev2.ConvertedEdit{}
-	for _, part := range converted.Parts {
-		for _, existingPart := range existing {
-			if existingPart.PartID == part.ID {
-				edit.ModifiedParts = append(edit.ModifiedParts, &bridgev2.ConvertedEditPart{
-					Part:    existingPart,
-					Type:    part.Type,
-					Content: part.Content,
-					Extra:   part.Extra,
-				})
-				break
-			}
-		}
-	}
-	if len(edit.ModifiedParts) == 0 && len(converted.Parts) > 0 && len(existing) > 0 {
-		part := converted.Parts[0]
-		edit.ModifiedParts = append(edit.ModifiedParts, &bridgev2.ConvertedEditPart{
-			Part:    existing[0],
-			Type:    part.Type,
-			Content: part.Content,
-		})
-	}
-	return edit, nil
 }
 
 func addForwardHeader(content *event.MessageEventContent, header string) *event.MessageEventContent {

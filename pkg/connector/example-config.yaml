@@ -29,6 +29,7 @@ displayname_template: "{{or .FullName .Phone .ID}}"
 
 # How many chats to fetch and sync when connecting.
 # The login response contains the most recent 40 chats, more are fetched page by page.
+# After a disconnect, chats that got messages since are synced even beyond this limit.
 chat_sync_limit: 100
 # Maximum number of members to sync for group chats.
 # Members are also added lazily when they send messages.

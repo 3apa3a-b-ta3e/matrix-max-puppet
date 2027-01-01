@@ -70,6 +70,9 @@ type MaxClient struct {
 	// missed contains the chats (int64) in which catching up has failed.
 	missed sync.Map
 
+	// reactions contains the reactions that will be synced in a moment.
+	reactions reactionQueue
+
 	// recentEdits contains message IDs edited from Matrix, to ignore their echoes.
 	recentEdits sync.Map // int64 -> time.Time
 }
@@ -165,8 +168,8 @@ func (mc *MaxClient) Connect(ctx context.Context) {
 	mc.runDone = done
 	mc.stopLock.Unlock()
 
-	events := make(chan *maxclient.Frame, 2048)
-	go mc.eventLoop(runCtx, events)
+	events := make(chan *maxclient.Frame, maxQueuedEvents)
+	go mc.eventLoop(runCtx, events, newChatQueues(runCtx))
 	go func() {
 		defer close(done)
 		if previous != nil {
@@ -301,11 +304,18 @@ func (mc *MaxClient) connectOnce(ctx context.Context, events chan *maxclient.Fra
 	mc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
 	meta := mc.meta()
 	cli := maxclient.New(mc.main.Config.clientConfig(meta.DeviceID, meta.InstanceID, meta.Mobile), mc.log.With().Str("component", "max transport").Logger())
+	var tooMany atomic.Bool
 	cli.SetEventHandler(func(frame *maxclient.Frame) {
+		if tooMany.Load() {
+			return
+		}
 		select {
 		case events <- frame:
 		default:
-			mc.log.Error().Int("opcode", int(frame.Opcode)).Msg("Event buffer full, dropping event")
+			// What is dropped here can only be caught up on with a new connection
+			tooMany.Store(true)
+			mc.log.Error().Int("opcode", int(frame.Opcode)).Msg("Too many events are waiting, reconnecting to catch up on the next ones")
+			go cli.Close()
 		}
 	})
 	if err := cli.Connect(ctx); err != nil {
@@ -344,10 +354,6 @@ func (mc *MaxClient) connectOnce(ctx context.Context, events chan *maxclient.Fra
 		meta.Token = resp.Token
 		needSave = true
 	}
-	if resp.Time != 0 {
-		meta.ChatsSync = int64(resp.Time)
-		needSave = true
-	}
 	if needSave {
 		if err = mc.userLogin.Save(ctx); err != nil {
 			mc.log.Warn().Err(err).Msg("Failed to save user login")
@@ -356,15 +362,56 @@ func (mc *MaxClient) connectOnce(ctx context.Context, events chan *maxclient.Fra
 	mc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 	mc.log.Info().Int("chats", len(resp.Chats)).Msg("Connected to MAX")
 
-	go mc.syncChats(ctx, cli, resp.Chats)
+	loginTime, connected := int64(resp.Time), time.Now()
+	if loginTime == 0 {
+		loginTime = connected.UnixMilli()
+	}
+	synced := make(chan struct{}) // closed if the chats could be synced
+	since := meta.ChatsSync
+	go func() {
+		if mc.syncChats(ctx, cli, resp.Chats, since) {
+			close(synced)
+		}
+	}()
 
-	select {
-	case <-cli.Done():
-		return cli.Err()
-	case <-ctx.Done():
-		return ctx.Err()
+	// What arrives from now on is bridged, so after the next login only what is newer than this has to
+	// be caught up on. It's saved now and then, a little behind in case the connection is dead already.
+	save := func(until int64) {
+		if until <= meta.ChatsSync {
+			return
+		}
+		meta.ChatsSync = until
+		if err := mc.userLogin.Save(ctx); err != nil && ctx.Err() == nil {
+			mc.log.Warn().Err(err).Msg("Failed to save up to when the chats are synced")
+		}
+	}
+	ticker := time.NewTicker(syncMarkerInterval)
+	defer ticker.Stop()
+	isSynced := false
+	for {
+		select {
+		case <-synced:
+			synced, isSynced = nil, true
+			save(loginTime)
+		case <-ticker.C:
+			if isSynced && !tooMany.Load() {
+				save(loginTime + (time.Since(connected) - syncMarkerInterval).Milliseconds())
+			}
+		case <-cli.Done():
+			if tooMany.Load() {
+				return errTooManyEvents
+			}
+			return cli.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
+
+// syncMarkerInterval is how often the time up to which the chats are synced is saved.
+const syncMarkerInterval = 5 * time.Minute
+
+var errTooManyEvents = errors.New("too many events were waiting")
 
 func (mc *MaxClient) updateRemoteProfile(ctx context.Context, self *maxclient.User) {
 	name := self.FullName()
@@ -383,9 +430,11 @@ func (mc *MaxClient) updateRemoteProfile(ctx context.Context, self *maxclient.Us
 	}
 }
 
-// syncChats creates or updates portals for the most recent chats.
-func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initial []*maxclient.Chat) {
+// syncChats creates or updates portals for the most recent chats, and for those that got messages
+// since the given time (unix ms, 0 if that isn't known). It returns false if that failed.
+func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initial []*maxclient.Chat, since int64) bool {
 	limit := mc.main.Config.ChatSyncLimit
+	oldest := int64(0) // when something last happened in the last chat of the list so far
 	known := make(map[int64]bool, len(initial))
 	chats := make([]*maxclient.Chat, 0, len(initial))
 	// Each page is queued before the next one is requested, to catch up on the chats before
@@ -397,7 +446,11 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 			}
 			known[int64(chat.ID)] = true
 			added++
-			if limit > 0 && len(chats) >= limit || ctx.Err() != nil {
+			if t := int64(chat.LastEventTime); t > 0 && (oldest == 0 || t < oldest) {
+				oldest = t
+			}
+			missed := since > 0 && chat.LastMessage != nil && int64(chat.LastMessage.Time) > since
+			if limit > 0 && len(chats) >= limit && !missed || ctx.Err() != nil {
 				continue
 			}
 			chats = append(chats, chat)
@@ -409,20 +462,14 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 		return added
 	}
 	add(initial)
-	// Page backwards through the chat list until the limit is reached.
-	for len(chats) < limit {
-		marker := int64(0)
-		for _, chat := range chats {
-			if t := int64(chat.LastEventTime); t > 0 && (marker == 0 || t < marker) {
-				marker = t
-			}
-		}
-		if marker == 0 {
-			break
-		}
-		more, err := cli.ListChats(ctx, marker)
+	// Page backwards through the chat list until the limit is reached, and the time the bridge was
+	// last connected.
+	ok := true
+	for oldest > 0 && (len(chats) < limit || since > 0 && oldest > since) {
+		more, err := cli.ListChats(ctx, oldest)
 		if err != nil {
 			mc.log.Warn().Err(err).Msg("Failed to fetch more chats")
+			ok = false
 			break
 		}
 		if add(more) == 0 {
@@ -431,7 +478,7 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 	}
 	for _, chat := range chats {
 		if ctx.Err() != nil || mc.getClient() != cli {
-			return
+			return false
 		}
 		if chat.Type == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
 			continue
@@ -439,6 +486,7 @@ func (mc *MaxClient) syncChats(ctx context.Context, cli *maxclient.Client, initi
 		mc.ensureSubscribed(ctx, int64(chat.ID))
 		time.Sleep(subscribeInterval)
 	}
+	return ok
 }
 
 // subscribeInterval spaces out the subscriptions made on connect.

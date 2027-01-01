@@ -121,18 +121,23 @@ func (c *Client) SendMessage(ctx context.Context, params SendMessageParams) (*Me
 	return sent, nil
 }
 
-// EditMessage edits the text of a message.
-func (c *Client) EditMessage(ctx context.Context, chatID, messageID int64, text string, elements []Element) (*Message, error) {
+// EditMessage edits the text of a message. hasMedia has to be true if the message has media, which then
+// isn't mentioned in the request: it isn't known whether MAX takes an empty list for "no change" or for
+// "remove all".
+func (c *Client) EditMessage(ctx context.Context, chatID, messageID int64, text string, elements []Element, hasMedia bool) (*Message, error) {
 	if elements == nil {
 		elements = []Element{}
 	}
-	resp, err := c.Request(ctx, OpMsgEdit, map[string]any{
-		"chatId":      chatID,
-		"messageId":   messageID,
-		"text":        text,
-		"elements":    elements,
-		"attachments": []any{},
-	})
+	payload := map[string]any{
+		"chatId":    chatID,
+		"messageId": messageID,
+		"text":      text,
+		"elements":  elements,
+	}
+	if !hasMedia {
+		payload["attachments"] = []any{}
+	}
+	resp, err := c.Request(ctx, OpMsgEdit, payload)
 	if err != nil {
 		return nil, err
 	}

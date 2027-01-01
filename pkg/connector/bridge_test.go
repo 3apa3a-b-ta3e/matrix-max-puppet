@@ -50,6 +50,7 @@ type maxMessage struct {
 	Text   string `json:"text"`
 	Time   int64  `json:"time"`
 	Type   string `json:"type"`
+	Status string `json:"status,omitempty"`
 
 	Attaches []map[string]any `json:"attaches,omitempty"`
 }
@@ -61,10 +62,22 @@ type fakeMAX struct {
 	listed    []int64 // the chats in the login response
 	loginErr  string  // the error a login gets
 	logins    int
+	listFails bool
 	failFirst int // this many history requests fail
 	requests  int // history requests
 	pageSize  int // the most messages in a page
 	conn      *websocket.Conn
+	age       time.Duration                     // how old added messages are
+	held      map[int64]chan struct{}           // chats whose info comes only once this is closed
+	got       map[maxclient.Opcode][]gotRequest // all requests
+}
+
+type gotRequest map[string]any
+
+func (f *fakeMAX) requestsFor(opcode maxclient.Opcode) []gotRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.got[opcode])
 }
 
 func (f *fakeMAX) chat(chatID int64) map[string]any {
@@ -79,6 +92,9 @@ func (f *fakeMAX) chat(chatID int64) map[string]any {
 func (f *fakeMAX) answer(req *maxclient.Frame) (payload any, isErr bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	var got gotRequest
+	_ = json.Unmarshal(req.Payload, &got)
+	f.got[req.Opcode] = append(f.got[req.Opcode], got)
 	switch req.Opcode {
 	case maxclient.OpLogin:
 		f.logins++
@@ -93,7 +109,27 @@ func (f *fakeMAX) answer(req *maxclient.Frame) (payload any, isErr bool) {
 			return map[string]any{"id": userID, "names": []any{map[string]any{"firstName": name, "type": "ONEME"}}}
 		}
 		return map[string]any{"profile": map[string]any{"contact": user(testSelf, "Self")}, "chats": chats,
-			"contacts": []any{user(testOther, "Other")}, "time": time.Now().UnixMilli()}, false
+			"contacts": []any{user(testOther, "Other")}, "time": f.nowLocked()}, false
+	case maxclient.OpChatsList:
+		if f.listFails {
+			return map[string]any{"error": "server.error", "message": "try later"}, true
+		}
+		var p struct {
+			Marker int64 `json:"marker"`
+		}
+		_ = json.Unmarshal(req.Payload, &p)
+		// The next older chat
+		var next map[string]any
+		for chatID := range f.history {
+			chat := f.chat(chatID)
+			if t := chat["lastEventTime"].(int64); t < p.Marker && (next == nil || t > next["lastEventTime"].(int64)) {
+				next = chat
+			}
+		}
+		if next == nil {
+			return map[string]any{"chats": []any{}}, false
+		}
+		return map[string]any{"chats": []any{next}}, false
 	case maxclient.OpChatInfo:
 		var p struct {
 			ChatIDs []int64 `json:"chatIds"`
@@ -135,6 +171,16 @@ func (f *fakeMAX) answer(req *maxclient.Frame) (payload any, isErr bool) {
 	}
 }
 
+// nowLocked is the time at the fake MAX: that of the newest message.
+func (f *fakeMAX) nowLocked() (now int64) {
+	for _, msgs := range f.history {
+		if len(msgs) > 0 {
+			now = max(now, msgs[len(msgs)-1].Time)
+		}
+	}
+	return now + 1
+}
+
 func historyPage(msgs []maxMessage, from int64, backward, forward, pageSize int) []maxMessage {
 	split, _ := slices.BinarySearchFunc(msgs, from, func(m maxMessage, t int64) int { return int(m.Time - t) })
 	older, newer := msgs[:split], msgs[split:]
@@ -161,13 +207,35 @@ func (f *fakeMAX) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.t.Errorf("fake MAX: %v", err)
 			return
 		}
-		payload, isErr := f.answer(req)
-		cmd := maxclient.CmdResponse
-		if isErr {
-			cmd = maxclient.CmdError
+		answer := func() {
+			payload, isErr := f.answer(req)
+			cmd := maxclient.CmdResponse
+			if isErr {
+				cmd = maxclient.CmdError
+			}
+			f.send(conn, cmd, req.Seq, req.Opcode, payload)
 		}
-		f.send(conn, cmd, req.Seq, req.Opcode, payload)
+		if held := f.heldBy(req); held != nil {
+			go func() {
+				<-held
+				answer()
+			}()
+			continue
+		}
+		answer()
 	}
+}
+
+func (f *fakeMAX) heldBy(req *maxclient.Frame) chan struct{} {
+	var p struct {
+		ChatIDs []int64 `json:"chatIds"`
+	}
+	if req.Opcode != maxclient.OpChatInfo || json.Unmarshal(req.Payload, &p) != nil || len(p.ChatIDs) == 0 {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.held[p.ChatIDs[0]]
 }
 
 func (f *fakeMAX) send(conn *websocket.Conn, cmd maxclient.Command, seq int64, opcode maxclient.Opcode, payload any) {
@@ -188,32 +256,37 @@ func (f *fakeMAX) addLocked(chatID int64, count int) (last maxMessage) {
 	for range count {
 		n := int64(len(msgs) + 1)
 		last = maxMessage{ID: chatID*1_000_000 + n, ChatID: chatID, Sender: testOther, Text: fmt.Sprintf("%d-%d", chatID, n),
-			Time: time.Now().Add(-time.Hour).UnixMilli() + n, Type: "USER"}
-		if len(msgs) > 0 {
-			last.Time = max(last.Time, msgs[len(msgs)-1].Time+1)
-		}
+			Time: max(time.Now().Add(-f.age).UnixMilli(), f.nowLocked()), Type: "USER"}
 		msgs = append(msgs, last)
+		f.history[chatID] = msgs
 	}
-	f.history[chatID] = msgs
 	return last
 }
 
 // say adds a message and sends it to the connected client.
-func (f *fakeMAX) say(chatID int64, attaches ...map[string]any) {
+func (f *fakeMAX) say(chatID int64, attaches ...map[string]any) maxMessage {
 	msg := f.add(chatID, 1)
 	msg.Attaches = attaches
+	f.push(maxclient.OpNotifMessage, map[string]any{"chatId": chatID, "message": msg})
+	return msg
+}
+
+// push sends an event to the connected client.
+func (f *fakeMAX) push(opcode maxclient.Opcode, payload any) {
 	f.mu.Lock()
 	conn := f.conn
 	f.mu.Unlock()
-	f.send(conn, maxclient.CmdRequest, 1, maxclient.OpNotifMessage, map[string]any{"chatId": chatID, "message": msg})
+	f.send(conn, maxclient.CmdRequest, 1, opcode, payload)
 }
 
 type fakeMatrix struct {
 	bridgev2.MatrixConnector
-	mu     sync.Mutex
-	rooms  int
-	sent   map[id.RoomID][]string
-	states []status.BridgeState
+	mu    sync.Mutex
+	rooms int
+
+	uploads int
+	sent    map[id.RoomID][]string
+	states  []status.BridgeState
 }
 
 func (m *fakeMatrix) Init(*bridgev2.Bridge)       {}
@@ -262,10 +335,29 @@ type fakeIntent struct {
 
 func (i *fakeIntent) GetMXID() id.UserID   { return i.mxid }
 func (i *fakeIntent) IsDoublePuppet() bool { return false }
-func (i *fakeIntent) SendMessage(_ context.Context, roomID id.RoomID, _ event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
+func (i *fakeIntent) UploadMedia(_ context.Context, _ id.RoomID, data []byte, _, _ string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
 	i.m.mu.Lock()
 	defer i.m.mu.Unlock()
-	body := content.AsMessage().Body
+	i.m.uploads++
+	return id.ContentURIString(fmt.Sprintf("mxc://k/%d-%s", i.m.uploads, data)), nil, nil
+}
+func (i *fakeIntent) SendMessage(_ context.Context, roomID id.RoomID, evtType event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
+	i.m.mu.Lock()
+	defer i.m.mu.Unlock()
+	var body string
+	switch parsed := content.Parsed.(type) {
+	case *event.MessageEventContent:
+		describe := func(msg *event.MessageEventContent) string {
+			return strings.TrimSpace(msg.Body + " " + string(msg.URL))
+		}
+		if body = describe(parsed); parsed.NewContent != nil {
+			body = fmt.Sprintf("edit %s: %s", parsed.RelatesTo.EventID, describe(parsed.NewContent))
+		}
+	case *event.RedactionEventContent:
+		body = "redact " + string(parsed.Redacts)
+	default:
+		body = evtType.Type
+	}
 	if i.mxid == "@maxbot:k" {
 		body = "bot: " + body
 	}
@@ -304,7 +396,8 @@ func newTestBridge(t *testing.T, listed ...int64) *testBridge {
 	old := historyRetryDelay
 	historyRetryDelay = 10 * time.Millisecond
 	tb := &testBridge{t: t,
-		max:    &fakeMAX{t: t, history: map[int64][]maxMessage{}, listed: listed, pageSize: 100},
+		max: &fakeMAX{t: t, history: map[int64][]maxMessage{}, listed: listed, pageSize: 100, age: time.Hour,
+			held: map[int64]chan struct{}{}, got: map[maxclient.Opcode][]gotRequest{}},
 		matrix: &fakeMatrix{sent: map[id.RoomID][]string{}},
 	}
 	srv := httptest.NewServer(tb.max)

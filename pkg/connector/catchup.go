@@ -164,22 +164,14 @@ func getHistory(ctx context.Context, cli historyFetcher, chatID, from int64, bac
 // skipped is true. newest is the time of the newest message the chat is known to have, 0 if that
 // isn't known.
 func fetchNewer(ctx context.Context, cli historyFetcher, chatID, since, lastBridged, newest int64, limit int) (msgs []*maxclient.Message, skipped bool, err error) {
-	seen := map[maxclient.Int]bool{maxclient.Int(lastBridged): true}
-	add := func(page []*maxclient.Message) {
-		for _, msg := range page {
-			if int64(msg.Time) >= since && !seen[msg.ID] {
-				seen[msg.ID] = true
-				msgs = append(msgs, msg)
-			}
-		}
-	}
+	h := &historyPart{since: since, seen: map[maxclient.Int]bool{maxclient.Int(lastBridged): true}}
 	// Usually everything fits in the first page. It starts a millisecond earlier in case MAX leaves
 	// out the start: others may have been sent in the same millisecond as the last bridged message.
 	page, err := getHistory(ctx, cli, chatID, since-1, 0, maxHistoryBatch)
 	if err != nil {
 		return nil, false, err
 	}
-	add(page)
+	h.add(page)
 	reached := since // everything up to here has been fetched
 	if len(page) > 0 {
 		reached = max(reached, int64(page[len(page)-1].Time))
@@ -188,20 +180,62 @@ func fetchNewer(ctx context.Context, cli historyFetcher, chatID, since, lastBrid
 	// if there are too many. One less than asked for may already be a full page: MAX may count the
 	// message at the start.
 	complete := len(page) < maxHistoryBatch-1 && reached >= newest
-	from := max(time.Now().UnixMilli(), newest, reached) + 1
-	for fromEnd := 0; !complete && fromEnd < limit; {
-		if page, err = getHistory(ctx, cli, chatID, from, maxHistoryBatch, 0); err != nil {
+	if !complete {
+		if complete, err = h.fetchBackwards(ctx, cli, chatID, max(newest, reached), reached, limit); err != nil {
 			return nil, false, err
 		}
-		if len(page) == 0 {
-			complete = true // there is nothing older
-			break
+	}
+	msgs, cut := h.newestOf(limit)
+	return msgs, cut || !complete, nil
+}
+
+// fetchLatest fetches the latest messages of a chat, oldest first. more is true if there are older ones.
+func fetchLatest(ctx context.Context, cli historyFetcher, chatID, newest int64, limit int) (msgs []*maxclient.Message, more bool, err error) {
+	h := &historyPart{seen: map[maxclient.Int]bool{}}
+	complete, err := h.fetchBackwards(ctx, cli, chatID, newest, 0, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	msgs, cut := h.newestOf(limit)
+	return msgs, cut || !complete, nil
+}
+
+// historyPart collects messages from several pages of a chat's history.
+type historyPart struct {
+	since int64 // older messages are left out
+	seen  map[maxclient.Int]bool
+	msgs  []*maxclient.Message
+}
+
+func (h *historyPart) add(page []*maxclient.Message) (added int) {
+	for _, msg := range page {
+		if int64(msg.Time) >= h.since && !h.seen[msg.ID] {
+			h.seen[msg.ID] = true
+			h.msgs = append(h.msgs, msg)
+			added++
 		}
-		before := len(msgs)
-		add(page)
-		fromEnd += len(msgs) - before
+	}
+	return added
+}
+
+// fetchBackwards fetches from now (or newest, if that is later) back to the time reached, or until
+// there are limit more messages. It returns whether nothing is missing in between.
+func (h *historyPart) fetchBackwards(ctx context.Context, cli historyFetcher, chatID, newest, reached int64, limit int) (complete bool, err error) {
+	from := max(time.Now().UnixMilli(), newest) + 1
+	for fetched := 0; fetched < limit; {
+		// A few more than needed: a page may start with messages that came with the last one
+		page, err := getHistory(ctx, cli, chatID, from, min(maxHistoryBatch, limit-fetched+20), 0)
+		if err != nil {
+			return false, err
+		}
+		if len(page) == 0 {
+			return true, nil // there is nothing older
+		}
+		fetched += h.add(page)
 		oldest := int64(page[0].Time)
-		complete = oldest <= reached
+		if oldest <= reached {
+			return true, nil
+		}
 		// One more than the oldest, for others sent in the same millisecond
 		next := oldest + 1
 		if next >= from {
@@ -210,17 +244,21 @@ func fetchNewer(ctx context.Context, cli historyFetcher, chatID, since, lastBrid
 		if next >= from {
 			// Only the oldest one again: there is nothing older. Anything else is a server that
 			// doesn't go back further.
-			complete = int64(page[len(page)-1].Time) <= from
-			break
+			return int64(page[len(page)-1].Time) <= from, nil
 		}
 		from = next
 	}
-	slices.SortFunc(msgs, func(a, b *maxclient.Message) int {
+	return false, nil
+}
+
+// newestOf returns the messages in order, at most the limit's number of the newest ones. cut is true
+// if there were more.
+func (h *historyPart) newestOf(limit int) (msgs []*maxclient.Message, cut bool) {
+	slices.SortFunc(h.msgs, func(a, b *maxclient.Message) int {
 		return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
 	})
-	if len(msgs) > limit {
-		msgs = msgs[len(msgs)-limit:]
-		complete = false
+	if len(h.msgs) > limit {
+		return h.msgs[len(h.msgs)-limit:], true
 	}
-	return msgs, !complete, nil
+	return h.msgs, false
 }

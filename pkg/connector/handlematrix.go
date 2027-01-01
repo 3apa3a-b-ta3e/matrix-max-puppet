@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -42,30 +43,16 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 
 	content := msg.Content
 	content.RemoveReplyFallback()
-	switch content.MsgType {
-	case event.MsgText, event.MsgNotice:
-		params.Text, params.Elements = matrixToMax(content)
-	case event.MsgEmote:
-		text, elements := matrixToMax(content)
-		prefix := "* "
-		shift := len([]rune(prefix))
-		for i := range elements {
-			elements[i].From += shift
-		}
-		params.Text, params.Elements = prefix+text, elements
-	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
+	params.Text, params.Elements, err = matrixText(content)
+	if err != nil {
+		return nil, err
+	}
+	if content.MsgType.IsMedia() {
 		attach, err := mc.uploadMatrixMedia(ctx, cli, content)
 		if err != nil {
 			return nil, err
 		}
 		params.Attaches = []maxclient.SendAttach{attach}
-		if content.FileName != "" && content.Body != "" && content.Body != content.FileName {
-			params.Text, params.Elements = matrixToMax(content)
-		}
-	case event.MsgLocation:
-		params.Text = locationText(content)
-	default:
-		return nil, fmt.Errorf("%w: %s", bridgev2.ErrUnsupportedMessageType, content.MsgType)
 	}
 	if params.Text == "" && len(params.Attaches) == 0 {
 		return nil, fmt.Errorf("empty message")
@@ -87,14 +74,48 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	if sent.Time == 0 {
 		timestamp = time.Now()
 	}
+	meta := &MessageMetadata{}
+	if content.MsgType.IsMedia() && len(sent.Attaches) == 1 {
+		// For edits made in MAX later
+		meta.Attach = attachKey(&sent.Attaches[0])
+		meta.Media = withoutCaption(content)
+		meta.Caption = params.Text != ""
+	}
 	return &bridgev2.MatrixMessageResponse{
 		DB: &database.Message{
+			Metadata:  meta,
 			ID:        makeMessageID(int64(sent.ID)),
 			SenderID:  makeUserID(mc.selfID),
 			Timestamp: timestamp,
 		},
 		RemovePending: txnID,
 	}, nil
+}
+
+// matrixText returns the text of a Matrix message in MAX, which for media is the caption.
+func matrixText(content *event.MessageEventContent) (string, []maxclient.Element, error) {
+	switch {
+	case content.MsgType == event.MsgText, content.MsgType == event.MsgNotice:
+		text, elements := matrixToMax(content)
+		return text, elements, nil
+	case content.MsgType == event.MsgEmote:
+		const prefix = "* "
+		text, elements := matrixToMax(content)
+		for i := range elements {
+			elements[i].From += len(prefix)
+		}
+		return prefix + text, elements, nil
+	case content.MsgType.IsMedia():
+		if content.GetCaption() == "" {
+			return "", nil, nil // the body is the file name
+		}
+		text, elements := matrixToMax(content)
+		return text, elements, nil
+	case content.MsgType == event.MsgLocation:
+		return locationText(content), nil, nil
+	default:
+		return "", nil, fmt.Errorf("%w: %s", bridgev2.ErrUnsupportedMessageType, content.MsgType)
+	}
 }
 
 func locationText(content *event.MessageEventContent) string {
@@ -170,10 +191,26 @@ func (mc *MaxClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixE
 	}
 	content := msg.Content
 	content.RemoveReplyFallback()
-	text, elements := matrixToMax(content)
+	text, elements, err := matrixText(content)
+	if err != nil {
+		return err
+	}
+	isMedia := content.MsgType.IsMedia()
+	if text == "" && !isMedia {
+		return fmt.Errorf("empty message")
+	}
 	mc.markEditedFromMatrix(msgID)
-	_, err = cli.EditMessage(ctx, chatID, msgID, text, elements)
-	return err
+	edited, err := cli.EditMessage(ctx, chatID, msgID, text, elements, isMedia)
+	if err != nil {
+		return err
+	}
+	if isMedia && edited != nil && edited.ID != 0 && len(edited.Attaches) == 0 {
+		zerolog.Ctx(ctx).Warn().Int64("message_id", msgID).Msg("MAX's answer to an edited caption has no media: it may have been removed")
+	}
+	if meta := messageMeta(msg.EditTarget); meta.Attach != "" {
+		meta.Caption = text != ""
+	}
+	return nil
 }
 
 func (mc *MaxClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {
