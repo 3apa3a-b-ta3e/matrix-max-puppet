@@ -160,6 +160,10 @@ ready; set `MAX_BRIDGE_PORT` if `appservice.port` isn't 29340.
 General bridge setup (homeserver registration, permissions, encryption) works the same as
 for every mautrix bridge: see <https://docs.mau.fi/bridges/go/setup.html>.
 
+**Never change `encryption.pickle_key`** once the bridge has run with encryption on, and keep a copy of it
+with your backups. It encrypts the bridge's own encryption keys in the database: with another one, the
+bridge can't read them any more. The first start puts a random one in place of `generate`.
+
 ### Logging in
 
 Start a chat with the bridge bot (`@maxbot:your.server`) and send `login`.
