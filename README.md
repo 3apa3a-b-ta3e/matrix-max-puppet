@@ -22,8 +22,9 @@ own user account**, the same way the web client at web.max.ru does. That means:
   Matrix as sent by *your* Matrix account, and vice versa.
 
 > [!NOTE]
-> **Status: works against live MAX.** CI builds the image
-> `ghcr.io/<owner>/matrix-max-puppet` for amd64 and arm64.
+> **Status: works against live MAX.** To try it, see the [quick start](#quick-start).
+> [Releases](https://github.com/3apa3a-b-ta3e/matrix-max-puppet/releases) come with the image
+> `ghcr.io/3apa3a-b-ta3e/matrix-max-puppet`, for amd64 and arm64.
 >
 > **Verified live:** binary-protocol handshake and session, token login, the
 > app-free **phone/SMS login** with a two-factor cloud password (mobile
@@ -140,25 +141,74 @@ MAX doesn't tell the bridge when someone votes, and a Matrix client only counts 
 
 ## Setup
 
-Requirements: Go 1.27+ with CGO (for SQLite) or Docker, and a Matrix
-homeserver where you can register appservices (Synapse, Conduit, …).
+You need a Matrix homeserver where you can register appservices (Synapse, Conduit, …).
+
+### Quick start
+
+With Docker, as root or as a user who may use Docker:
+
+1. Get [docker-compose.yml](docker-compose.yml) into a directory of its own. If your homeserver runs in Docker,
+   change the file as its comments say, so that the two share a network.
+
+   ```bash
+   mkdir -m 700 matrix-max-puppet && cd matrix-max-puppet && curl -O https://raw.githubusercontent.com/3apa3a-b-ta3e/matrix-max-puppet/main/docker-compose.yml
+   ```
+
+2. Let the bridge write its config, `data/config.yaml`:
+
+   ```bash
+   docker compose run --rm matrix-max-puppet
+   ```
+
+3. Set these in it, and leave the rest as it is:
+
+   | Setting | Value |
+   |---|---|
+   | `homeserver.address` | where the bridge reaches the homeserver: `http://synapse:8008` on a shared Docker network, otherwise its public address, `https://matrix.example.com` |
+   | `homeserver.domain` | the server's name: `example.com` for `@alice:example.com` |
+   | `appservice.address` | where the homeserver reaches the bridge: `http://matrix-max-puppet:29340` on a shared Docker network, otherwise `http://localhost:29340` |
+   | `appservice.hostname` | `0.0.0.0`; with the default, nothing outside the container reaches the bridge |
+   | `database.type`, `database.uri` | `sqlite3-fk-wal` and `file:/data/bridge.db?_txlock=immediate`, or a Postgres database of its own |
+   | `bridge.permissions` | who may use the bridge: your domain as `user`, and yourself as `admin` |
+   | `backfill.enabled` | `true`, or messages are missed whenever the bridge is offline ([Backfill](#backfill)) |
+   | `encryption.allow` | `true` if you want to talk to the bot, and use its rooms, encrypted; Element encrypts new chats by itself |
+
+4. Let it write `data/registration.yaml`, with the same command:
+
+   ```bash
+   docker compose run --rm matrix-max-puppet
+   ```
+
+5. Register it with the homeserver. For Synapse: copy the file to where Synapse can read it, add its path to
+   `app_service_config_files` in `homeserver.yaml`, and restart Synapse. Keep the file secret: its tokens let
+   anyone act as the bridge.
+6. Start the bridge:
+
+   ```bash
+   docker compose up -d
+   ```
+
+Then [log in](#logging-in). `docker compose ps` says `healthy` when the bridge has reached the homeserver; if
+it doesn't, see `docker compose logs`. If `appservice.port` isn't 29340, set `MAX_BRIDGE_PORT` to it for that
+check.
+
+Everything else (Postgres, encryption, double puppeting, other homeservers) works the same as for every mautrix
+bridge: see <https://docs.mau.fi/bridges/go/setup.html>.
+
+### Without Docker
+
+Go 1.27+ with CGO (for SQLite) is needed to build the bridge. The settings are the same, except that
+`appservice.hostname` can stay as it is if the homeserver runs on the same machine.
 
 ```sh
 ./build.sh                                  # produces ./matrix-max-puppet
-./matrix-max-puppet -e -c config.yaml             # write example config
-$EDITOR config.yaml                         # homeserver, database, permissions, network section
+./matrix-max-puppet -e -c config.yaml       # writes the config: change it as above
 ./matrix-max-puppet -g -c config.yaml -r registration.yaml
 # register registration.yaml with your homeserver, then:
 ./matrix-max-puppet -c config.yaml
 ```
 
-With Docker, run `docker compose up` three times: the first start writes
-`data/config.yaml`, the second writes `data/registration.yaml`, and the third
-runs the bridge. The image has a health check, which asks the bridge itself whether it's
-ready; set `MAX_BRIDGE_PORT` if `appservice.port` isn't 29340.
-
-General bridge setup (homeserver registration, permissions, encryption) works the same as
-for every mautrix bridge: see <https://docs.mau.fi/bridges/go/setup.html>.
+### The encryption key
 
 **Never change `encryption.pickle_key`** once the bridge has run with encryption on, and keep a copy of it
 with your backups. It encrypts the bridge's own encryption keys in the database: with another one, the
@@ -193,7 +243,11 @@ message IDs then got the chat's ID in front (MAX's IDs are only unique within a 
 older versions don't find messages stored in this way. The first start with a newer version takes
 about a minute longer per million messages.
 
-[CHANGELOG.md](CHANGELOG.md) says what else has changed.
+[CHANGELOG.md](CHANGELOG.md) says what else has changed. Where the bridge stays, name a version
+(`:v0.1.0`) rather than `latest`, and read what's new before you raise it.
+
+A backup of the database is as sensitive as the database: both have the session tokens of your MAX accounts.
+[SECURITY.md](SECURITY.md) says what else has to stay secret, and how to report a security problem privately.
 
 ### Double puppeting
 
@@ -385,6 +439,16 @@ around them:
 go test ./pkg/maxclient -fuzz FuzzDecodeFrame -fuzztime 1m
 go test ./pkg/maxclient -fuzz FuzzMsgpackRoundTrip -fuzztime 1m
 ```
+
+## Releases
+
+To release, raise `Version` in `cmd/matrix-max-puppet/main.go`, add a section for it to `CHANGELOG.md` (CI
+insists on it), and merge. `.github/workflows/build.yml` then pushes the image as `v<version>` and `latest`, and
+makes the GitHub release with that section as its text. Other merges only push `sha-<commit>`, and their
+version has the commit in it (`v0.1.0+dev.…`).
+
+The workflows name GitHub actions by commit, as a tag can be moved to other code. Dependabot updates the commit
+and the version behind it.
 
 ## Acknowledgements
 

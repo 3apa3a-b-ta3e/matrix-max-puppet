@@ -1,14 +1,19 @@
-# Example: run the bridge next to an existing homeserver.
-# On first start the container writes /data/config.yaml and exits; edit it,
-# start again to get /data/registration.yaml, register it with your homeserver,
-# then start the container a third time.
+# The bridge, for a homeserver that you have already. README.md, "Quick start", says how to start it.
 services:
   matrix-max-puppet:
-    build: .
+    image: ghcr.io/3apa3a-b-ta3e/matrix-max-puppet:latest # a version, as in :v0.1.0, is better once it stays
+    # build: . # instead of the image: from the source
     restart: unless-stopped
     volumes:
-      - ./data:/data
-    # The appservice listener (appservice.port in config.yaml, default 29340)
-    # must be reachable from the homeserver.
+      - ./data:/data # config.yaml, registration.yaml, and the database unless it's Postgres
+
+    # The homeserver sends its events to port 29340 (appservice.port in config.yaml).
+    # If it runs on this machine, but not in Docker:
     ports:
       - "127.0.0.1:29340:29340"
+    # If it runs in Docker: take the two lines above out, and put the bridge on its network instead
+    # ("docker network ls" shows the name):
+    #networks: [homeserver]
+
+#networks:
+#  homeserver: { external: true, name: synapse_default }

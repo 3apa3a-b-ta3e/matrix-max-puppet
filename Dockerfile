@@ -14,6 +14,8 @@ RUN go mod download
 ARG TARGETPLATFORM
 RUN xx-apk add --no-cache gcc musl-dev
 COPY . .
+# The release, as in v0.1.0 (build.sh; .github/workflows/build.yml sets it)
+ARG TAG=
 RUN GO=xx-go CGO_ENABLED=1 ./build.sh && xx-verify matrix-max-puppet
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
