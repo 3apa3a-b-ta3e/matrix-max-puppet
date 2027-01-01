@@ -27,7 +27,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # on main, every merge gets its image
 
 jobs:
   test:
@@ -40,6 +40,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          [ -z "$out" ] || { echo "::error::not gofmt-ed: $out"; exit 1; }
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -48,7 +52,7 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -66,6 +70,7 @@ jobs:
             type=semver,pattern=v{{version}}
             type=ref,event=pr
 
+      # Only for the final stage's few commands: the compiler isn't emulated (Dockerfile)
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 

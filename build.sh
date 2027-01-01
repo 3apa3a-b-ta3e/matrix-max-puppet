@@ -1,11 +1,12 @@
 #!/bin/sh
 # Builds the matrix-max-puppet binary. CGO is required for the SQLite driver.
+# GO: the go command to use (the Dockerfile cross-compiles with xx-go).
 set -e
 MAUTRIX_VERSION=$(grep 'maunium.net/go/mautrix ' go.mod | awk '{ print $2 }')
 TAG=$(git describe --exact-match --tags 2>/dev/null || true)
 COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-go build -ldflags="-s -w \
+"${GO:-go}" build -ldflags="-s -w \
   -X main.Tag=$TAG \
   -X main.Commit=$COMMIT \
   -X main.BuildTime=$BUILD_TIME \
