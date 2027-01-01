@@ -20,6 +20,13 @@ func (mc *MaxConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
 	return &bridgev2.NetworkGeneralCapabilities{
 		Provisioning: bridgev2.ProvisioningCapabilities{
 			ResolveIdentifier: bridgev2.ResolveIdentifierCapabilities{CreateDM: true, LookupPhone: true, ContactList: true},
+			GroupCreation: map[string]bridgev2.GroupTypeCapabilities{groupType: {
+				TypeDescription: "a group chat",
+				Name:            bridgev2.GroupFieldCapability{Allowed: true, Required: true},
+				Avatar:          bridgev2.GroupFieldCapability{Allowed: true},
+				Topic:           bridgev2.GroupFieldCapability{Allowed: true},
+				Participants:    bridgev2.GroupFieldCapability{Allowed: true},
+			}},
 		},
 	}
 }
@@ -41,8 +48,30 @@ var formattingCaps = event.FormattingFeatureMap{
 
 func (mc *MaxClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	maxSize := mc.main.mediaSizeLimit()
+	// The ID has to change with whatever is changed here
+	capsID := "ru.max.capabilities.2027_01_01"
+	var state event.StateFeatureMap
+	var members event.MemberFeatureMap
+	if isDialog(portal) {
+		capsID += "+dm"
+	} else {
+		// MAX decides who may do it
+		state = event.StateFeatureMap{
+			event.StateRoomName.Type:   {Level: event.CapLevelFullySupported},
+			event.StateTopic.Type:      {Level: event.CapLevelFullySupported},
+			event.StateRoomAvatar.Type: {Level: event.CapLevelPartialSupport}, // it can't be removed
+		}
+		members = event.MemberFeatureMap{
+			event.MemberActionInvite: event.CapLevelFullySupported,
+			event.MemberActionKick:   event.CapLevelFullySupported,
+			event.MemberActionBan:    event.CapLevelPartialSupport, // removed like with a kick
+		}
+	}
 	return &event.RoomFeatures{
-		ID:         "ru.max.capabilities.2026_11_27",
+		ID:            capsID,
+		State:         state,
+		MemberActions: members,
+
 		Formatting: formattingCaps,
 		File: event.FileFeatureMap{
 			event.MsgImage: {
@@ -50,7 +79,7 @@ func (mc *MaxClient) GetCapabilities(ctx context.Context, portal *bridgev2.Porta
 					"image/jpeg": event.CapLevelFullySupported,
 					"image/png":  event.CapLevelFullySupported,
 					"image/webp": event.CapLevelFullySupported,
-					"image/gif":  event.CapLevelPartialSupport,
+					"*/*":        event.CapLevelPartialSupport, // sent as a file
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: maxTextLength,
@@ -61,6 +90,7 @@ func (mc *MaxClient) GetCapabilities(ctx context.Context, portal *bridgev2.Porta
 					"video/mp4":       event.CapLevelFullySupported,
 					"video/quicktime": event.CapLevelPartialSupport,
 					"video/webm":      event.CapLevelPartialSupport,
+					"*/*":             event.CapLevelPartialSupport, // sent as a file
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: maxTextLength,
@@ -71,6 +101,23 @@ func (mc *MaxClient) GetCapabilities(ctx context.Context, portal *bridgev2.Porta
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: maxTextLength,
 				MaxSize:          maxSize,
+			},
+			// Without these, bridgev2 refuses them
+			event.CapMsgSticker: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{"*/*": event.CapLevelPartialSupport}, // sent as a picture or file
+				MaxSize:   maxSize,
+			},
+			event.CapMsgGIF: {
+				MimeTypes:        map[string]event.CapabilitySupportLevel{"*/*": event.CapLevelPartialSupport}, // sent as a video or file
+				Caption:          event.CapLevelFullySupported,
+				MaxCaptionLength: maxTextLength,
+				MaxSize:          maxSize,
+			},
+			event.CapMsgVoice: {
+				// Other types are sent as files
+				MimeTypes: map[string]event.CapabilitySupportLevel{"audio/ogg": event.CapLevelFullySupported, "*/*": event.CapLevelPartialSupport},
+				Caption:   event.CapLevelPartialSupport, // with one, it's sent as a file
+				MaxSize:   maxSize,
 			},
 			event.MsgFile: {
 				MimeTypes:        map[string]event.CapabilitySupportLevel{"*/*": event.CapLevelFullySupported},

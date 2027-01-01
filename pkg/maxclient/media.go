@@ -248,22 +248,36 @@ func (c *Client) UploadFile(ctx context.Context, file io.ReaderAt, size int64, f
 
 // UploadVideo uploads a video and returns the video ID and token to use in VideoAttach.
 func (c *Client) UploadVideo(ctx context.Context, file io.ReaderAt, size int64, fileName string) (Int, string, error) {
+	info, err := c.uploadAV(ctx, "video", map[string]any{"count": 1}, file, size, fileName)
+	return info.VideoID, info.Token, err
+}
+
+// UploadVoice uploads a voice message (Ogg Opus) and returns the ID and token to use in VoiceAttach. MAX
+// takes these where it takes videos.
+func (c *Client) UploadVoice(ctx context.Context, file io.ReaderAt, size int64, fileName string) (Int, string, error) {
+	info, err := c.uploadAV(ctx, "audio", map[string]any{"count": 1, "type": 2, "uploaderType": 1, "profile": false}, file, size, fileName)
+	return info.VideoID, info.Token, err
+}
+
+func (c *Client) uploadAV(ctx context.Context, kind string, request map[string]any, file io.ReaderAt, size int64, fileName string) (info uploadInfo, err error) {
 	var resp struct {
 		Info []uploadInfo `json:"info"`
 	}
-	if err := c.RequestInto(ctx, OpVideoUpload, map[string]any{"count": 1}, &resp); err != nil {
-		return 0, "", fmt.Errorf("failed to request video upload URL: %w", err)
+	if err = c.RequestInto(ctx, OpVideoUpload, request, &resp); err != nil {
+		return info, fmt.Errorf("failed to request %s upload URL: %w", kind, err)
 	}
 	if len(resp.Info) == 0 || resp.Info[0].URL == "" {
-		return 0, "", fmt.Errorf("server didn't return a video upload URL")
+		return info, fmt.Errorf("server didn't return a %s upload URL", kind)
 	}
-	info := resp.Info[0]
-	ch := c.registerAttachWaiter("video", info.VideoID)
-	defer c.removeAttachWaiter("video", info.VideoID)
+	info = resp.Info[0]
+	ch := c.registerAttachWaiter(kind, info.VideoID)
+	defer c.removeAttachWaiter(kind, info.VideoID)
 	contentRange := fmt.Sprintf("bytes 0-%d/%d", size-1, size)
-	if err := c.uploadBinary(ctx, info.URL, file, size, fileName, contentRange); err != nil {
-		return 0, "", fmt.Errorf("video upload failed: %w", err)
+	if err = c.uploadBinary(ctx, info.URL, file, size, fileName, contentRange); err != nil {
+		return info, fmt.Errorf("%s upload failed: %w", kind, err)
 	}
-	c.waitAttach(ctx, ch)
-	return info.VideoID, info.Token, nil
+	if kind == "video" { // it isn't known whether MAX says so for voice messages: SendMessage waits if it has to
+		c.waitAttach(ctx, ch)
+	}
+	return info, nil
 }

@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"os"
 	"slices"
@@ -52,8 +53,14 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	if err != nil {
 		return nil, err
 	}
+	voice := params.Text == "" && isVoiceMessage(content)
 	if content.MsgType.IsMedia() {
-		attach, err := mc.uploadMatrixMedia(ctx, cli, content)
+		attach, err := mc.uploadMatrixMedia(ctx, cli, content, voice)
+		if err != nil && voice && ctx.Err() == nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to upload a voice message: sending it as a file")
+			voice = false
+			attach, err = mc.uploadMatrixMedia(ctx, cli, content, false)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -73,6 +80,16 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	sent, err := cli.SendMessage(ctx, params)
 	if plain, ok := withoutMentions(ctx, err, params.Elements); ok {
 		params.Elements = plain
+		sent, err = cli.SendMessage(ctx, params)
+	}
+	var refusal *maxclient.Error
+	if voice && errors.As(err, &refusal) && !refusal.IsRateLimit() {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("MAX refused a voice message: sending it as a file")
+		attach, uploadErr := mc.uploadMatrixMedia(ctx, cli, content, false)
+		if uploadErr != nil {
+			return nil, uploadErr
+		}
+		params.Attaches = []maxclient.SendAttach{attach}
 		sent, err = cli.SendMessage(ctx, params)
 	}
 	if err != nil {
@@ -186,7 +203,8 @@ func locationText(content *event.MessageEventContent) string {
 	return "📍 https://maps.google.com/?q=" + geo
 }
 
-func (mc *MaxClient) uploadMatrixMedia(ctx context.Context, cli *maxclient.Client, content *event.MessageEventContent) (maxclient.SendAttach, error) {
+// uploadMatrixMedia copies a file from Matrix to MAX, as a voice message if voice is true.
+func (mc *MaxClient) uploadMatrixMedia(ctx context.Context, cli *maxclient.Client, content *event.MessageEventContent, voice bool) (maxclient.SendAttach, error) {
 	if content.Info != nil && content.Info.Size > 0 && int64(content.Info.Size) > mc.main.mediaSizeLimit() {
 		return nil, fmt.Errorf("%w: %d bytes, of %d allowed", bridgev2.ErrMediaTooLarge, content.Info.Size, mc.main.mediaSizeLimit())
 	}
@@ -205,7 +223,7 @@ func (mc *MaxClient) uploadMatrixMedia(ctx context.Context, cli *maxclient.Clien
 	defer release()
 	var attach maxclient.SendAttach
 	err = mc.main.Bridge.Bot.DownloadMediaToFile(ctx, uri, content.File, false, func(file *os.File) (err error) {
-		attach, err = mc.uploadToMAX(ctx, cli, content, file, fileName)
+		attach, err = mc.uploadToMAX(ctx, cli, content, file, fileName, voice)
 		return err
 	})
 	var uploadErr bridgev2.CallbackError
@@ -217,7 +235,13 @@ func (mc *MaxClient) uploadMatrixMedia(ctx context.Context, cli *maxclient.Clien
 	return attach, nil
 }
 
-func (mc *MaxClient) uploadToMAX(ctx context.Context, cli *maxclient.Client, content *event.MessageEventContent, file *os.File, fileName string) (maxclient.SendAttach, error) {
+// What MAX takes as pictures and as videos. Other types are sent as files.
+var (
+	photoTypes = []string{"image/jpeg", "image/png", "image/webp"}
+	videoTypes = []string{"video/mp4", "video/quicktime", "video/webm"}
+)
+
+func (mc *MaxClient) uploadToMAX(ctx context.Context, cli *maxclient.Client, content *event.MessageEventContent, file *os.File, fileName string, voice bool) (maxclient.SendAttach, error) {
 	stat, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -234,29 +258,82 @@ func (mc *MaxClient) uploadToMAX(ctx context.Context, cli *maxclient.Client, con
 		start := make([]byte, 512)
 		n, _ := file.ReadAt(start, 0)
 		mimeType = http.DetectContentType(start[:n])
+		if content.MsgType == event.MsgVideo {
+			mimeType = "video/mp4" // not all are recognised, and MAX converts them
+		}
+	}
+	if plain, _, err := mime.ParseMediaType(mimeType); err == nil {
+		mimeType = plain
 	}
 
 	switch {
-	case content.MsgType == event.MsgImage && mimeType != "image/gif":
+	case voice:
+		voiceID, token, err := cli.UploadVoice(ctx, file, size, fileName)
+		if err != nil {
+			return nil, err
+		}
+		return maxclient.VoiceAttach(voiceID, token, voiceDuration(content), voiceWave(content.MSC1767Audio)), nil
+	case (content.MsgType == event.MsgImage || content.MsgType == event.CapMsgSticker) && slices.Contains(photoTypes, mimeType):
 		token, err := cli.UploadPhoto(ctx, file, size, fileName, mimeType)
 		if err != nil {
 			return nil, err
 		}
 		return maxclient.PhotoAttach(token), nil
-	case content.MsgType == event.MsgVideo:
+	case content.MsgType == event.MsgVideo && slices.Contains(videoTypes, mimeType):
 		videoID, token, err := cli.UploadVideo(ctx, file, size, fileName)
 		if err != nil {
 			return nil, err
 		}
 		return maxclient.VideoAttach(videoID, token), nil
 	default:
-		// GIFs, audio and other files are sent as documents to preserve them as-is.
+		// GIFs, audio, and pictures and videos of other types are sent as documents to preserve them as-is.
 		fileID, err := cli.UploadFile(ctx, file, size, fileName)
 		if err != nil {
 			return nil, err
 		}
 		return maxclient.FileAttach(fileID), nil
 	}
+}
+
+// isVoiceMessage returns true for what was recorded in Matrix, if MAX can play it: Ogg Opus, which most
+// clients record. MAX also wants to know how long it is.
+func isVoiceMessage(content *event.MessageEventContent) bool {
+	if content.MsgType != event.MsgAudio || content.MSC3245Voice == nil || content.Info == nil || voiceDuration(content) <= 0 {
+		return false
+	}
+	mimeType, _, err := mime.ParseMediaType(content.Info.MimeType)
+	return err == nil && mimeType == "audio/ogg"
+}
+
+func voiceDuration(content *event.MessageEventContent) time.Duration {
+	ms := 0
+	if content.MSC1767Audio != nil {
+		ms = content.MSC1767Audio.Duration
+	}
+	if ms <= 0 && content.Info != nil {
+		ms = content.Info.Duration
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// voiceWaveLength is how many values MAX has for the loudness of a voice message over its length.
+const voiceWaveLength = 80
+
+// voiceWave turns the waveform of a Matrix voice message, of any length, into MAX's. MAX's scale isn't
+// known: the loudest part is 127 here, the most that fits in a byte with or without a sign.
+func voiceWave(audio *event.MSC1767Audio) []byte {
+	wave := make([]byte, voiceWaveLength)
+	if audio == nil || len(audio.Waveform) == 0 {
+		return wave
+	}
+	loudest := max(slices.Max(audio.Waveform), 1)
+	for i := range wave {
+		// The loudest of the values that fall into this part, or the nearest one if there are fewer
+		from := i * len(audio.Waveform) / voiceWaveLength
+		to := max((i+1)*len(audio.Waveform)/voiceWaveLength, from+1)
+		wave[i] = byte(max(slices.Max(audio.Waveform[from:to]), 0) * 127 / loudest)
+	}
+	return wave
 }
 
 func (mc *MaxClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixEdit) error {

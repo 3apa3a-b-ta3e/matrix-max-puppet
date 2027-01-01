@@ -91,7 +91,11 @@ own user account**, the same way the web client at web.max.ru does. That means:
 **Matrix → MAX**
 - [x] Text, notices, emotes with formatting
 - [x] Mentions of MAX users and of other users of the bridge
-- [x] Images, videos, files, audio (sent as files), GIFs (sent as files to keep animation)
+- [x] Images, videos, files, audio (sent as files), GIFs (sent as files to keep animation). Images and
+  videos in formats that MAX may not know (HEIC, MKV, …) are sent as files too
+- [x] Stickers (sent as pictures, animated ones as files)
+- [x] Voice messages (Ogg Opus, which Element and most clients record). With a caption, in another format,
+  or if MAX refuses them, they're sent as files. *Not yet verified live.*
 - [x] Captions
 - [x] Replies, edits, redactions
 - [x] Reactions (MAX allows one reaction per user and message, so a new one replaces the old)
@@ -101,6 +105,11 @@ own user account**, the same way the web client at web.max.ru does. That means:
   `+7`; put `id:` before an ID that looks like one.
 - [x] Your MAX address book as a contact list, in clients that show one
 - [x] Starting DMs by inviting a `@max_<id>` ghost from a Matrix client
+- [x] Groups and channels: changing the name, topic and picture, inviting `@max_<id>` ghosts and removing
+  people, as far as you may in MAX. Leaving a room only leaves the chat in MAX with
+  `bridge.bridge_matrix_leave: true`. *Not yet verified live.*
+- [x] New groups: `create-group` in a room with a name and the ghosts you have invited makes a group in MAX
+  of it. *Not yet verified live.*
 - [x] Phone/SMS login and new-account registration without the MAX app (mobile protocol)
 
 **Known limitations / TODO**
@@ -108,9 +117,8 @@ own user account**, the same way the web client at web.max.ru does. That means:
   request. When MAX doesn't return that list, the bridge asks for your own
   reaction: in DMs the others are then the other user's, while in groups only
   your own reaction is synced.
-- Sending voice messages and stickers from Matrix (they're sent as files).
+- Removing the picture of a chat from Matrix (it can only be replaced).
 - Polls, calls, stories and bot keyboards are shown as notices or skipped.
-- Creating MAX group chats from Matrix.
 - When you leave a chat or are removed from it in MAX, and when its history is deleted there, nothing happens
   in Matrix yet. MAX doesn't document what it sends then; the log says what it looks like, without contents.
 - Texts over 4000 characters: MAX may refuse them, and the bridge then says so in the room.
@@ -251,6 +259,7 @@ pkg/connector/          bridgev2 network connector
   tomatrix.go           MAX message → Matrix content (formatting, media)
   edits.go              edits made in MAX, without fetching the same media again
   handlematrix.go       Matrix events → MAX requests
+  groups.go             changes of groups and channels from Matrix, new groups
   fromatrix.go          Matrix HTML → MAX text + formatting elements
   chatinfo.go           chats/users → bridgev2 ChatInfo/UserInfo
   members.go            members of large groups, page by page
