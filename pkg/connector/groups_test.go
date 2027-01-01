@@ -322,7 +322,9 @@ func TestCreateGroup(t *testing.T) {
 			maps.Copy(made, map[string]any{"id": -9, "owner": testSelf, "participants": map[string]int{"42": 0, "45": 0}, "participantsCount": 2})
 			tb.max.mu.Lock()
 			tb.max.info[-9] = made
-			tb.max.answers[maxclient.OpMsgSend] = []any{map[string]any{"chatId": -9, "chat": made}}
+			short := map[string]any{"id": -9, "type": "CHAT", "title": "Friends"} // members come only if the bridge asks
+			tb.max.answers[maxclient.OpMsgSend] = []any{map[string]any{"chatId": -9, "chat": short}}
+			tb.max.answers[maxclient.OpChatUpdate] = []any{map[string]any{"chat": short}}
 			tb.max.mu.Unlock()
 			params := &bridgev2.GroupCreateParams{Type: groupType, Name: &event.RoomNameEventContent{Name: "Friends"},
 				Participants: []networkid.UserID{makeUserID(testOther), makeUserID(testSelf), "46"},
@@ -345,6 +347,9 @@ func TestCreateGroup(t *testing.T) {
 			}
 			if len(resp.FailedParticipants) != 1 || resp.FailedParticipants["46"] == nil {
 				t.Errorf("not added: %v", resp.FailedParticipants)
+			}
+			if known := tb.client().chats.get(-9); known == nil || len(known.Participants) != 2 {
+				t.Errorf("the bridge knows %+v", known)
 			}
 			want := roomID(2)
 			if existing {

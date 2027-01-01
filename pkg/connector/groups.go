@@ -57,6 +57,14 @@ func isDialog(portal *bridgev2.Portal) bool {
 	return portal.RoomType == database.RoomTypeDM || portal.Metadata.(*PortalMetadata).ChatType == maxclient.ChatTypeDialog
 }
 
+// noteChanged keeps a chat that MAX has sent as the answer to a change. One without members is left out, as
+// the room's members would be removed: MAX sends the whole chat later.
+func (mc *MaxClient) noteChanged(chat *maxclient.Chat) {
+	if chat != nil && len(chat.Participants) > 0 {
+		mc.cacheChat(chat)
+	}
+}
+
 func (mc *MaxClient) updateChat(ctx context.Context, portal *bridgev2.Portal, update maxclient.ChatUpdate) (*maxclient.Chat, error) {
 	chatID, err := groupOf(portal)
 	if err != nil {
@@ -70,9 +78,7 @@ func (mc *MaxClient) updateChat(ctx context.Context, portal *bridgev2.Portal, up
 	if err != nil {
 		return nil, err
 	}
-	if chat != nil {
-		mc.cacheChat(chat)
-	}
+	mc.noteChanged(chat)
 	return chat, nil
 }
 
@@ -197,9 +203,7 @@ func (mc *MaxClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.M
 	if err != nil {
 		return nil, err
 	}
-	if chat != nil {
-		mc.cacheChat(chat)
-	}
+	mc.noteChanged(chat)
 	if add && !isIn(chat, userID) {
 		return nil, refused("MAX didn't add them: their settings may not allow it")
 	}
@@ -243,7 +247,7 @@ func (mc *MaxClient) CreateGroup(ctx context.Context, params *bridgev2.GroupCrea
 		return nil, err
 	}
 	log := zerolog.Ctx(ctx).With().Int64("chat_id", int64(chat.ID)).Logger()
-	mc.cacheChat(chat)
+	mc.noteChanged(chat)
 	portalKey := mc.makePortalKey(int64(chat.ID), chat.Type)
 	resp := &bridgev2.CreateChatResponse{PortalKey: portalKey}
 	// What can't be given when it's made. The group is there all the same if this fails
@@ -263,7 +267,15 @@ func (mc *MaxClient) CreateGroup(ctx context.Context, params *bridgev2.GroupCrea
 			log.Warn().Err(err).Msg("Failed to set the topic or picture of a new group")
 		} else if changed != nil {
 			chat = changed
-			mc.cacheChat(chat)
+			mc.noteChanged(chat)
+		}
+	}
+	if len(chat.Participants) == 0 {
+		if whole, err := cli.GetChat(ctx, int64(chat.ID)); err != nil {
+			log.Warn().Err(err).Msg("Failed to get the members of a new group")
+		} else {
+			chat = whole
+			mc.noteChanged(chat)
 		}
 	}
 	resp.PortalInfo = mc.chatToInfo(ctx, chat)
