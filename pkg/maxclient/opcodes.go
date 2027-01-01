@@ -77,6 +77,8 @@ const (
 	OpGetQR       Opcode = 288
 	OpGetQRStatus Opcode = 289
 	OpLoginByQR   Opcode = 291
+
+	OpSendVote Opcode = 304
 )
 
 // Command is the frame kind.

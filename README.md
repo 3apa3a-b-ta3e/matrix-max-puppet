@@ -86,6 +86,7 @@ own user account**, the same way the web client at web.max.ru does. That means:
 - [x] Service messages (member added/removed, title changed, …) as notices, followed by a member list resync
 - [x] Chat names, topics, avatars, members, admins (power levels). Of large groups, up to `max_member_sync` members
 - [x] User names, avatars, phone numbers
+- [x] Polls, which you can vote in from Matrix. *Not yet verified live, see [Polls](#polls).*
 - [x] History and messages missed during downtime (with `backfill.enabled` in the config)
 
 **Matrix → MAX**
@@ -110,6 +111,7 @@ own user account**, the same way the web client at web.max.ru does. That means:
   `bridge.bridge_matrix_leave: true`. *Not yet verified live.*
 - [x] New groups: `create-group` in a room with a name and the ghosts you have invited makes a group in MAX
   of it. *Not yet verified live.*
+- [x] Polls. *Not yet verified live.*
 - [x] Phone/SMS login and new-account registration without the MAX app (mobile protocol)
 
 **Known limitations / TODO**
@@ -118,11 +120,23 @@ own user account**, the same way the web client at web.max.ru does. That means:
   reaction: in DMs the others are then the other user's, while in groups only
   your own reaction is synced.
 - Removing the picture of a chat from Matrix (it can only be replaced).
-- Polls, calls, stories and bot keyboards are shown as notices or skipped.
+- Calls, stories and bot keyboards are shown as notices or skipped. Polls can't be closed from Matrix.
 - When you leave a chat or are removed from it in MAX, and when its history is deleted there, nothing happens
   in Matrix yet. MAX doesn't document what it sends then; the log says what it looks like, without contents.
 - Texts over 4000 characters: MAX may refuse them, and the bridge then says so in the room.
 - Channel post comments.
+
+### Polls
+
+MAX doesn't tell the bridge when someone votes, and a Matrix client only counts the votes in the room. So:
+
+- An open poll from MAX says in Matrix that its results are hidden until the end. After you vote, the bridge
+  writes them into the room, as MAX shows them then too. Everyone in the room sees that.
+- `!max poll-results`, as a reply to a poll, shows how it stands. Your own polls in MAX need it too: your
+  Matrix client only shows the votes from Matrix.
+- A closed poll is a text with its results.
+- In polls that you make from Matrix, votes can be changed, and people in MAX see who voted for what. Polls
+  whose results stay hidden until the end don't exist in MAX, so they become ordinary ones.
 
 ## Setup
 
@@ -259,6 +273,7 @@ pkg/connector/          bridgev2 network connector
   tomatrix.go           MAX message → Matrix content (formatting, media)
   edits.go              edits made in MAX, without fetching the same media again
   handlematrix.go       Matrix events → MAX requests
+  polls.go              polls, votes and results
   groups.go             changes of groups and channels from Matrix, new groups
   fromatrix.go          Matrix HTML → MAX text + formatting elements
   chatinfo.go           chats/users → bridgev2 ChatInfo/UserInfo

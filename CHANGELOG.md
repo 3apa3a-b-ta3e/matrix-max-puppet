@@ -25,6 +25,7 @@ the database any more, so make a backup first.
 - Names, topics, pictures and members of groups and channels can be changed from Matrix, and new groups
   made with `create-group`. **Note:** until now, such changes only happened in the Matrix room. Now they
   change the chat in MAX for everyone, so removing someone from the room removes them from the group.
+- Polls, in both directions. You can vote from Matrix, and `poll-results` shows how a poll stands.
 
 **Changed**
 - After a reconnect, only the chats in which something has happened are synced. Pauses are random, and
