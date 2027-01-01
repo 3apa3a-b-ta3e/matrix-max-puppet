@@ -15,7 +15,10 @@ connection:
     # Locale and timezone reported to MAX.
     locale: ru
     timezone: Europe/Moscow
-    # Optional HTTP(S)/SOCKS5 proxy URL, e.g. socks5://user:pass@host:1080
+    # Optional proxy for all connections to MAX, for every kind of login and for media:
+    # http://host:3128, https://host:3128 or socks5://user:pass@host:1080
+    # An HTTP proxy has to allow CONNECT to port 443. The bridge doesn't start if the
+    # address is invalid, and it never goes around a proxy that doesn't work.
     proxy:
     # Interval between keepalive pings in seconds.
     ping_interval_seconds: 30

@@ -1,5 +1,7 @@
 # matrix-max-puppet
 
+**English** | [Русский](README.ru.md)
+
 A Matrix ↔ [MAX](https://max.ru) **puppeting** bridge, built on the
 [mautrix-go bridgev2](https://github.com/mautrix/go) framework (the same
 framework as [mautrix-telegram](https://github.com/mautrix/telegram)).
@@ -148,6 +150,28 @@ appservice method: add your homeserver to `double_puppet.secrets`. See
 Enable `backfill.enabled: true` in the config to fetch history when portals
 are created and to catch up on messages missed while the bridge was offline.
 
+Up to `backfill.max_catchup_messages` (default 500) are caught up on in each chat.
+If more were missed, the newest ones are bridged and a notice in the room says that
+older ones are missing; the same goes for messages that couldn't be fetched. Both
+can still be read in MAX.
+
+### Proxy
+
+`network.connection.proxy` is used for everything the bridge exchanges with MAX: all
+three kinds of login, and media. It takes `http://`, `https://` and `socks5://`
+addresses, with a username and password if needed (special characters in them have to
+be percent-encoded). HTTP proxies have to allow `CONNECT` to port 443. The bridge
+doesn't start if the address is invalid, and never connects around the proxy.
+
+### When MAX refuses the login
+
+If MAX says that the session is no longer valid, the bridge stops and asks you to log
+in again. After a rate limit it keeps the session and tries again after a minute, then
+after longer and longer pauses of up to an hour. An error it doesn't know, but which
+could mean an invalid session, is retried in the same way seven times (about an hour)
+before it's taken for one. The error code is in the log. MAX doesn't document its codes: please
+report ones that are handled wrongly.
+
 ## Architecture
 
 ```
@@ -161,6 +185,8 @@ pkg/maxclient/          MAX protocol client (binary MessagePack frames)
   auth.go               handshake, SMS, QR, 2FA password, registration, token login
   api.go                messages, edits, reactions, history, chats, contacts
   media.go              photo/file/video upload and media download
+  proxy.go              connections through HTTP and SOCKS5 proxies
+  redact.go             keeps tokens and the like out of logs and errors
   types.go              protocol types
 pkg/connector/          bridgev2 network connector
   connector.go          NetworkConnector
@@ -172,6 +198,7 @@ pkg/connector/          bridgev2 network connector
   fromatrix.go          Matrix HTML → MAX text + formatting elements
   chatinfo.go           chats/users → bridgev2 ChatInfo/UserInfo
   backfill.go           history fetching
+  catchup.go            messages missed while disconnected
   startchat.go          resolve user IDs and phone numbers, contact list
   capabilities.go       room features advertised to Matrix clients
 ```
@@ -203,15 +230,37 @@ The bridge has two transports. QR and token logins use the web WebSocket
 a TLS stream to `api2.oneme.ru:443` (anchored to the bundled Russian Trusted
 Root CA), presenting the Android app's device attestation. The attestation is
 SHA-256 hashes of a known app build (`pkg/maxclient/fingerprints.json`, from the
-PyMax project) combined with a per-connection seed, and the handshake presents
-the same app version and its build number. Without the matching build number
-MAX still accepts the SMS request (it returns a token) but never sends the code.
-When MAX stops accepting the embedded app versions, refresh that file from PyMax
-and rebuild; the newest version in it is what phone logins present. A login remembers its transport, so
-reconnects use the same one.
+[PyMax](https://github.com/MaxApiTeam/PyMax) project) combined with a per-connection
+seed, and the handshake presents the same app version and its build number. Without the
+matching build number MAX still accepts the SMS request (it returns a token) but never
+sends the code. A login remembers its transport, so reconnects use the same one.
+
+### App versions
+
+What the bridge tells MAX it is:
+
+| Login | Presents | Comes from |
+|---|---|---|
+| `login phone` | Android app **26.37.1** (build 6900) | the newest entry of `pkg/maxclient/fingerprints.json` |
+| `login qr`, `login token` | web client **26.11.11** | `network.connection.app_version` in the config |
+
+Last compared on 2027-01-01 with PyMax 2.5.1 (released 2026-12-27), the newest release:
+its newest Android version is the same, and the hashes of all eight embedded versions
+(26.33.1 to 26.37.1) match. PyMax presents 26.11.8 as its web version.
+
+When MAX stops accepting the Android version, refresh the file from PyMax's
+`src/pymax/_data/apk_fingerprints.json` (newest version first) and rebuild. The web version
+only has to be changed in the config. It is written there when the config is created, so a
+newer default doesn't reach an existing installation.
+
+### When something breaks
 
 If something stops working after a MAX update, set the log level to `trace`
 to see raw frames, and compare with the current web client or PyMax.
+
+**Trace logs contain private data**: messages, names and phone numbers. Look through
+them before you share them. Left out are the contents of login requests (phone number,
+SMS code, password), tokens, and the query part of links, which gives access to media.
 
 ## Tests
 
@@ -222,6 +271,9 @@ go test -race ./...
 The tests cover formatting conversion in both directions, protocol type
 decoding, and the WebSocket client (request/response matching, errors,
 concurrency, upload notifications) against an in-process fake server.
+`bridge_test.go` runs the connector in a real bridgev2 bridge between a fake MAX
+and a fake Matrix, for catching up after downtime, reconnecting and refused logins. The proxy
+tests connect the mobile transport through fake proxies.
 
 ## Acknowledgements
 

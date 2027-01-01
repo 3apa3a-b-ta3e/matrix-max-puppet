@@ -147,6 +147,11 @@ type Client struct {
 	log  zerolog.Logger
 	http *http.Client
 
+	// proxy is the parsed cfg.Proxy. If that can't be parsed, proxyErr is set and
+	// nothing connects: going around the proxy could give away the server's address.
+	proxy    *url.URL
+	proxyErr error
+
 	transport transport
 	transLock sync.RWMutex
 	writeLock sync.Mutex
@@ -177,17 +182,16 @@ type Client struct {
 func New(cfg Config, log zerolog.Logger) *Client {
 	cfg.fillDefaults()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg.Proxy != "" {
-		if proxyURL, err := url.Parse(cfg.Proxy); err == nil {
-			transport.Proxy = http.ProxyURL(proxyURL)
-		} else {
-			log.Warn().Err(err).Msg("Invalid proxy URL, ignoring")
-		}
+	proxyURL, proxyErr := ParseProxy(cfg.Proxy)
+	if proxyErr != nil || proxyURL != nil {
+		transport.Proxy = func(*http.Request) (*url.URL, error) { return proxyURL, proxyErr }
 	}
 	return &Client{
 		cfg:           cfg,
 		log:           log,
 		http:          &http.Client{Transport: transport, Timeout: 15 * time.Minute},
+		proxy:         proxyURL,
+		proxyErr:      proxyErr,
 		pending:       make(map[int64]chan *Frame),
 		attachWaiters: make(map[string]chan struct{}),
 		done:          make(chan struct{}),
@@ -227,10 +231,13 @@ func (c *Client) Err() error {
 
 // Connect opens the connection and starts the read and ping loops.
 func (c *Client) Connect(ctx context.Context) error {
+	if c.proxyErr != nil {
+		return c.proxyErr
+	}
 	var tr transport
 	var err error
 	if c.cfg.Mobile {
-		tr, err = dialTCP(ctx, &c.cfg)
+		tr, err = dialTCP(ctx, &c.cfg, c.proxy)
 	} else {
 		tr, err = dialWebSocket(ctx, &c.cfg, c.http.Transport)
 	}
@@ -308,7 +315,7 @@ func (c *Client) readLoop() {
 				Int("cmd", int(frame.Cmd)).
 				Int64("seq", frame.Seq).
 				Int("opcode", int(frame.Opcode)).
-				RawJSON("payload", nonEmptyJSON(frame.Payload)).
+				RawJSON("payload", payloadForLog(frame.Opcode, frame.Payload)).
 				Msg("Received frame")
 		}
 		if frame.Cmd == CmdResponse || frame.Cmd == CmdError {
@@ -419,7 +426,7 @@ func (c *Client) roundtrip(ctx context.Context, tr transport, opcode Opcode, msg
 		defer cancel()
 	}
 	if opcode != OpPing && c.log.GetLevel() <= zerolog.TraceLevel {
-		c.log.Trace().Int("opcode", int(opcode)).Int64("seq", seq).RawJSON("payload", nonEmptyJSON(rawJSONForLog)).Msg("Sending request")
+		c.log.Trace().Int("opcode", int(opcode)).Int64("seq", seq).RawJSON("payload", payloadForLog(opcode, rawJSONForLog)).Msg("Sending request")
 	}
 	c.writeLock.Lock()
 	err = tr.send(ctx, data, false)
@@ -436,7 +443,7 @@ func (c *Client) roundtrip(ctx context.Context, tr transport, opcode Opcode, msg
 			apiErr := &Error{Opcode: opcode}
 			if err = json.Unmarshal(resp.Payload, apiErr); err != nil || apiErr.Code == "" {
 				apiErr.Code = "unknown"
-				apiErr.Message = string(resp.Payload)
+				apiErr.Message = string(payloadForLog(opcode, resp.Payload))
 			}
 			return nil, apiErr
 		}
@@ -461,13 +468,6 @@ func (c *Client) RequestInto(ctx context.Context, opcode Opcode, payload any, ou
 		return fmt.Errorf("failed to decode response to opcode %d: %w", opcode, err)
 	}
 	return nil
-}
-
-func nonEmptyJSON(data json.RawMessage) json.RawMessage {
-	if len(data) == 0 {
-		return json.RawMessage("null")
-	}
-	return data
 }
 
 func attachKey(kind string, id Int) string {

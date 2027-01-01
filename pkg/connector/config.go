@@ -53,6 +53,9 @@ func (mc *MaxConnector) ValidateConfig() error {
 	if err != nil {
 		return fmt.Errorf("failed to parse displayname template: %w", err)
 	}
+	if _, err = maxclient.ParseProxy(mc.Config.Connection.Proxy); err != nil {
+		return fmt.Errorf("network.connection.proxy: %w", err)
+	}
 	if mc.Config.ChatSyncLimit < 0 {
 		mc.Config.ChatSyncLimit = 0
 	}
