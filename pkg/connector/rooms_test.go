@@ -35,6 +35,13 @@ func (tb *testBridge) sentTo(room, count int) (events []sentEvent) {
 	return events
 }
 
+// bodies returns what has been sent to a room so far.
+func (tb *testBridge) bodies(room int) []string {
+	tb.matrix.mu.Lock()
+	defer tb.matrix.mu.Unlock()
+	return slices.Clone(tb.matrix.sent[roomID(room)])
+}
+
 func roomID(number int) id.RoomID { return id.RoomID(fmt.Sprintf("!%d:k", number)) }
 
 // send sends a message of the user from Matrix.

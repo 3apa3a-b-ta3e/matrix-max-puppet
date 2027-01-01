@@ -25,7 +25,7 @@ connection:
     # An HTTP proxy has to allow CONNECT to port 443. The bridge doesn't start if the
     # address is invalid, and it never goes around a proxy that doesn't work.
     proxy:
-    # Interval between keepalive pings in seconds.
+    # Interval between keepalive pings in seconds, from 5 to 300.
     ping_interval_seconds: 30
 
 # Displayname template for MAX users.
@@ -35,8 +35,9 @@ displayname_template: "{{or .FullName .Phone .ID}}"
 # How many chats to fetch and sync when connecting.
 # The login response contains the most recent 40 chats, more are fetched page by page.
 # After a disconnect, chats that got messages since are synced even beyond this limit.
+# 0 = only the chats in the login response. Other chats get a room with their next message.
 chat_sync_limit: 100
-# Maximum number of members to sync for group chats.
+# Maximum number of members to sync for group chats, 0 = all of them. MAX sends them in pages of 50.
 # Members are also added lazily when they send messages.
 max_member_sync: 500
 # Should channels (one-way broadcast chats) be bridged?

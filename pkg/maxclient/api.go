@@ -233,13 +233,13 @@ func (c *Client) SubscribeChat(ctx context.Context, chatID int64, subscribe bool
 	return err
 }
 
-// MarkRead marks the chat as read up to the given message.
-func (c *Client) MarkRead(ctx context.Context, chatID, messageID int64) error {
+// MarkRead marks the chat as read up to the given message and time.
+func (c *Client) MarkRead(ctx context.Context, chatID, messageID int64, mark time.Time) error {
 	_, err := c.Request(ctx, OpChatMark, map[string]any{
 		"type":      "READ_MESSAGE",
 		"chatId":    chatID,
 		"messageId": messageID,
-		"mark":      time.Now().UnixMilli(),
+		"mark":      mark.UnixMilli(),
 	})
 	return err
 }
@@ -315,6 +315,24 @@ func (c *Client) GetContact(ctx context.Context, userID int64) (*User, error) {
 		}
 	}
 	return nil, fmt.Errorf("user %d not found", userID)
+}
+
+// GetChatMembers returns members of a chat, and the marker with which the next ones can be requested, 0 if
+// there are no more. The first request has marker 0.
+func (c *Client) GetChatMembers(ctx context.Context, chatID, marker int64, count int) (members []*User, next int64, err error) {
+	var resp struct {
+		Members []struct {
+			Contact *User `json:"contact"`
+		} `json:"members"`
+		Marker Int `json:"marker"`
+	}
+	err = c.RequestInto(ctx, OpChatMembers, map[string]any{"type": "MEMBER", "chatId": chatID, "marker": marker, "count": count}, &resp)
+	for _, member := range resp.Members {
+		if member.Contact != nil && member.Contact.ID != 0 {
+			members = append(members, member.Contact)
+		}
+	}
+	return members, int64(resp.Marker), err
 }
 
 // GetContactByPhone looks up a user by phone number (E.164, e.g. +79990000000).

@@ -24,6 +24,8 @@ type MaxConnector struct {
 
 	maxFileSize int64
 	slots       connectSlots
+
+	fromMAX, fromMatrix transfers
 }
 
 var (

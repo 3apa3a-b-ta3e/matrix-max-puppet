@@ -22,6 +22,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -111,3 +113,42 @@ func TestMediaCertificates(t *testing.T) {
 		}
 	}
 }
+
+// Large files aren't held in memory in either direction.
+func TestMediaMemory(t *testing.T) {
+	const size = 64 << 20
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if n, _ := io.Copy(io.Discard, r.Body); n != size {
+				t.Errorf("uploaded %d bytes", n)
+			}
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		_, _ = io.CopyN(w, zeros{}, size)
+	}))
+	defer srv.Close()
+	cli := New(Config{}, zerolog.Nop())
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	media, err := cli.OpenMedia(context.Background(), srv.URL, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer media.Body.Close()
+	if n, err := io.Copy(io.Discard, media.Body); n != size || media.Size != size || err != nil {
+		t.Errorf("downloaded %d bytes of %d, %v", n, media.Size, err)
+	}
+	if err = cli.uploadBinary(context.Background(), srv.URL, zeros{}, size, "a", ""); err != nil {
+		t.Error(err)
+	}
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > size/8 {
+		t.Errorf("%d MB were allocated for two transfers of %d MB", used>>20, size>>20)
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error)            { clear(p); return len(p), nil }
+func (zeros) ReadAt(p []byte, _ int64) (int, error) { clear(p); return len(p), nil }

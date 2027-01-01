@@ -104,16 +104,7 @@ func (mc *MaxClient) chatToInfo(ctx context.Context, chat *maxclient.Chat) *brid
 			Avatar:      mc.makeAvatar(chat.IconURL(), ""),
 			CanBackfill: true,
 		}
-		ids := chat.ParticipantIDs()
-		limit := mc.main.Config.MaxMemberSync
-		isFull := true
-		if limit > 0 && len(ids) > limit {
-			ids = ids[:limit]
-			isFull = false
-		}
-		if chat.ParticipantsCount > len(ids) {
-			isFull = false
-		}
+		ids, isFull := mc.chatMembers(ctx, chat)
 		members := &bridgev2.ChatMemberList{
 			IsFull:           isFull,
 			TotalMemberCount: chat.ParticipantsCount,

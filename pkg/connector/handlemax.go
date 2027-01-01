@@ -10,7 +10,9 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -88,15 +90,38 @@ func (mc *MaxClient) handleFrame(ctx context.Context, frame *maxclient.Frame, qu
 		if err = json.Unmarshal(frame.Payload, &evt); err == nil && evt.Contact != nil {
 			inChat(0, func(ctx context.Context) { mc.handleContactUpdate(ctx, evt.Contact) })
 		}
+	case maxclient.OpNotifProfile:
+		inChat(0, func(ctx context.Context) { mc.handleOwnProfile(ctx) })
 	case maxclient.OpNotifAttach, maxclient.OpNotifPresence, maxclient.OpNotifConfig:
 		// Upload notifications are handled inside maxclient, presence is not bridged.
 	default:
-		log.Trace().Msg("Unhandled MAX event") // its payload is in the "Received frame" line
+		// What the bridge doesn't know can be added once someone has seen what it looks like
+		shape := maxclient.Shape(frame.Payload)
+		if _, known := unknownEvents.LoadOrStore(fmt.Sprint(frame.Opcode, shape), true); !known {
+			log.Info().Str("shape", shape).Msg("Event that the bridge doesn't know")
+		}
 	}
 	if err != nil {
 		// Without the payload: it may contain messages and phone numbers
 		log.Warn().Err(err).Int("payload_size", len(frame.Payload)).Msg("Failed to parse MAX event")
 	}
+}
+
+// unknownEvents are the kinds of events that are in the log already.
+var unknownEvents sync.Map
+
+// handleOwnProfile is called when the user has changed their own profile.
+func (mc *MaxClient) handleOwnProfile(ctx context.Context) {
+	cli, err := mc.requireClient()
+	if err != nil {
+		return
+	}
+	self, err := cli.GetContact(ctx, mc.selfID)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get the changed profile")
+		return
+	}
+	mc.handleContactUpdate(ctx, self)
 }
 
 // portalKeyFor returns the portal key of the given chat and the chat, which is fetched if it's not cached.
@@ -143,7 +168,7 @@ func (mc *MaxClient) handleMessage(ctx context.Context, msg *maxclient.Message) 
 			TargetMessage: msgID,
 		})
 	case maxclient.MessageStatusEdited:
-		if maybeOwn && mc.isEditEcho(msgID) {
+		if maybeOwn && mc.ownEdits.isEcho(msgID, msg.Text) {
 			return
 		}
 		meta.Type = bridgev2.RemoteEventEdit
@@ -243,15 +268,24 @@ func (mc *MaxClient) handleTyping(ctx context.Context, evt *maxclient.TypingEven
 }
 
 func (mc *MaxClient) handleMark(ctx context.Context, evt *maxclient.MarkEvent) {
-	if evt.SetAsUnread || evt.Mark == 0 {
-		return
-	}
 	userID := int64(evt.UserID)
 	if userID == 0 {
 		userID = mc.selfID
 	}
+	if evt.SetAsUnread && userID != mc.selfID || !evt.SetAsUnread && evt.Mark == 0 {
+		return
+	}
 	portalKey, _, ok := mc.portalKeyFor(ctx, int64(evt.ChatID))
 	if !ok {
+		return
+	}
+	if userID == mc.selfID {
+		mc.userLogin.QueueRemoteEvent(&simplevent.MarkUnread{
+			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventMarkUnread, PortalKey: portalKey, Sender: mc.makeSender(userID)},
+			Unread:    evt.SetAsUnread,
+		})
+	}
+	if evt.SetAsUnread {
 		return
 	}
 	mc.userLogin.QueueRemoteEvent(&simplevent.Receipt{
@@ -447,7 +481,7 @@ func (mc *MaxClient) syncReactions(ctx context.Context, upd *reactionUpdate) {
 const maxReactionFetch = 100
 
 func (mc *MaxClient) handleChatUpdate(ctx context.Context, chat *maxclient.Chat, queues *chatQueues) {
-	prev := mc.cachedChat(int64(chat.ID))
+	prev := mc.chats.get(int64(chat.ID))
 	existed := prev != nil
 	mc.cacheChat(chat)
 	if chat.Type == maxclient.ChatTypeChannel && !mc.main.Config.BridgeChannels {
@@ -472,6 +506,9 @@ func (mc *MaxClient) handleChatUpdate(ctx context.Context, chat *maxclient.Chat,
 
 func (mc *MaxClient) handleContactUpdate(ctx context.Context, user *maxclient.User) {
 	mc.cacheUser(user)
+	if int64(user.ID) == mc.selfID {
+		mc.updateRemoteProfile(ctx, user)
+	}
 	ghost, err := mc.main.Bridge.GetExistingGhostByID(ctx, makeUserID(int64(user.ID)))
 	if err != nil || ghost == nil {
 		return

@@ -82,9 +82,9 @@ own user account**, the same way the web client at web.max.ru does. That means:
 - [x] Edits and deletions
 - [x] Channel posts, which come from the channel itself if MAX doesn't say who wrote them
 - [x] Reactions, your own (from other devices) and other users' (chats are subscribed to so MAX pushes them)
-- [x] Typing notifications and read receipts
+- [x] Typing notifications, read receipts, and chats marked as unread (with [double puppeting](#double-puppeting))
 - [x] Service messages (member added/removed, title changed, …) as notices, followed by a member list resync
-- [x] Chat names, topics, avatars, members, admins (power levels)
+- [x] Chat names, topics, avatars, members, admins (power levels). Of large groups, up to `max_member_sync` members
 - [x] User names, avatars, phone numbers
 - [x] History and messages missed during downtime (with `backfill.enabled` in the config)
 
@@ -97,7 +97,9 @@ own user account**, the same way the web client at web.max.ru does. That means:
 - [x] Reactions (MAX allows one reaction per user and message, so a new one replaces the old)
 - [x] Read receipts and typing notifications
 - [x] Locations (sent as a map link)
-- [x] Starting DMs by MAX user ID or phone number (`start-chat`)
+- [x] Starting DMs by phone number or MAX user ID (`start-chat`). Russian mobile numbers also work without
+  `+7`; put `id:` before an ID that looks like one.
+- [x] Your MAX address book as a contact list, in clients that show one
 - [x] Starting DMs by inviting a `@max_<id>` ghost from a Matrix client
 - [x] Phone/SMS login and new-account registration without the MAX app (mobile protocol)
 
@@ -109,6 +111,9 @@ own user account**, the same way the web client at web.max.ru does. That means:
 - Sending voice messages and stickers from Matrix (they're sent as files).
 - Polls, calls, stories and bot keyboards are shown as notices or skipped.
 - Creating MAX group chats from Matrix.
+- When you leave a chat or are removed from it in MAX, and when its history is deleted there, nothing happens
+  in Matrix yet. MAX doesn't document what it sends then; the log says what it looks like, without contents.
+- Texts over 4000 characters: MAX may refuse them, and the bridge then says so in the room.
 - Channel post comments.
 
 ## Setup
@@ -238,7 +243,8 @@ pkg/maxclient/          MAX protocol client (binary MessagePack frames)
   types.go              protocol types
 pkg/connector/          bridgev2 network connector
   connector.go          NetworkConnector
-  client.go             NetworkAPI: lifecycle, reconnect, chat sync, caches
+  client.go             NetworkAPI: lifecycle, reconnect, chat sync
+  cache.go              known chats and users, limit for media files at the same time
   login.go              QR / phone / token login flows
   handlemax.go          MAX events → bridgev2 remote events
   queue.go              one queue of events per chat, bundled reaction updates
@@ -247,6 +253,7 @@ pkg/connector/          bridgev2 network connector
   handlematrix.go       Matrix events → MAX requests
   fromatrix.go          Matrix HTML → MAX text + formatting elements
   chatinfo.go           chats/users → bridgev2 ChatInfo/UserInfo
+  members.go            members of large groups, page by page
   backfill.go           history fetching
   catchup.go            messages missed while disconnected
   startchat.go          resolve user IDs and phone numbers, contact list

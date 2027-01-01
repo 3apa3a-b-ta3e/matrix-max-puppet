@@ -245,7 +245,7 @@ func TestUploadFileWaitsForAttachNotification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	fileID, err := cli.UploadFile(ctx, []byte("hello"), "a.txt")
+	fileID, err := cli.UploadFile(ctx, strings.NewReader("hello"), 5, "a.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
