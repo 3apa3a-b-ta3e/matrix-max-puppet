@@ -21,9 +21,10 @@ import (
 	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
+// title returns the name of a chat's room from the database: the room itself is being changed meanwhile.
 func (tb *testBridge) title(chatID int64) string {
 	tb.t.Helper()
-	portal, err := tb.br.GetExistingPortalByKey(context.Background(), tb.client().makePortalKey(chatID, maxclient.ChatTypeChat))
+	portal, err := tb.br.DB.Portal.GetByKey(context.Background(), tb.client().makePortalKey(chatID, maxclient.ChatTypeChat))
 	if err != nil || portal == nil {
 		tb.t.Fatalf("no room for chat %d: %v", chatID, err)
 	}
