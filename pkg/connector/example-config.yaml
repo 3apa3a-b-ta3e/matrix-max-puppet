@@ -7,11 +7,16 @@ connection:
     websocket_url: wss://api.oneme.ru/websocket
     # Origin header sent when connecting.
     origin: https://web.max.ru
-    # Web client version reported to MAX. If logins start failing, try
-    # updating this to the version currently used by web.max.ru.
-    app_version: 26.11.11
-    # Browser user agent reported to MAX.
-    user_agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36
+    # Web client version reported to MAX, for QR and token logins. Empty: the one built into
+    # the bridge, which is updated with it. If MAX refuses it before there's a new version of
+    # the bridge, try the version currently used by web.max.ru.
+    app_version:
+    # Browser user agent reported to MAX. Empty: the built-in one.
+    user_agent:
+    # Newer Android app versions for phone logins, without updating the bridge: the path of a
+    # copy of PyMax's src/pymax/_data/apk_fingerprints.json. The newest version in it is used
+    # instead of the built-in one. Only read at the start. Empty: the built-in versions.
+    fingerprints_file:
     # Locale and timezone reported to MAX.
     locale: ru
     timezone: Europe/Moscow

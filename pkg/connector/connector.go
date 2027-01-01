@@ -23,6 +23,7 @@ type MaxConnector struct {
 	Config Config
 
 	maxFileSize int64
+	slots       connectSlots
 }
 
 var (

@@ -10,7 +10,7 @@ package main
 import (
 	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
 
-	"matrix-max-puppet/pkg/connector"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/connector"
 )
 
 // Information to find out exactly which commit the bridge was built from.

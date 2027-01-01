@@ -8,12 +8,16 @@
 package maxclient
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 )
 
 // The mobile client proves it's the official Android app with a device
@@ -25,6 +29,9 @@ import (
 //go:embed fingerprints.json
 var fingerprintsJSON []byte
 
+// defaultArch is the processor architecture whose hash every version must have.
+const defaultArch = "arm64-v8a"
+
 // APKFingerprint holds the per-app-version hashes used to build the attestation.
 type APKFingerprint struct {
 	AppVersion            string            `json:"app_version"`
@@ -34,18 +41,65 @@ type APKFingerprint struct {
 	SoMetaSHA256          map[string]string `json:"so_meta_sha256"`
 }
 
+// apkFingerprints has the newest version first.
 var apkFingerprints []APKFingerprint
 
 func init() {
-	if err := json.Unmarshal(fingerprintsJSON, &apkFingerprints); err != nil {
+	if err := SetFingerprints(fingerprintsJSON); err != nil {
 		panic(fmt.Sprintf("invalid embedded fingerprints: %v", err))
-	}
-	if len(apkFingerprints) == 0 {
-		panic("no embedded APK fingerprints")
 	}
 }
 
-// RecommendedAppVersion returns the newest embedded app version.
+// parseFingerprints reads the embedded file's layout, a list, and that of PyMax's apk_fingerprints.json,
+// an object with the versions as its keys.
+func parseFingerprints(data []byte) (fps []APKFingerprint, err error) {
+	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+		err = json.Unmarshal(data, &fps)
+		return fps, err
+	}
+	var byVersion map[string]APKFingerprint
+	if err = json.Unmarshal(data, &byVersion); err != nil {
+		return nil, err
+	}
+	for version, fp := range byVersion {
+		fp.AppVersion = version
+		fps = append(fps, fp)
+	}
+	return fps, nil
+}
+
+// SetFingerprints replaces the embedded fingerprints with those in a newer file, in this project's or in
+// PyMax's layout. It must not be called while there are connections.
+func SetFingerprints(data []byte) error {
+	fps, err := parseFingerprints(data)
+	if err != nil {
+		return err
+	}
+	if len(fps) == 0 {
+		return errors.New("there are no fingerprints in it")
+	}
+	for _, fp := range fps {
+		if fp.AppVersion == "" || fp.BuildNumber <= 0 {
+			return errors.New("an entry has no app_version or build_number")
+		}
+		for name, hash := range map[string]string{
+			"certificate_meta_sha256": fp.CertificateMetaSHA256,
+			"dex_meta_sha256":         fp.DexMetaSHA256,
+			"so_meta_sha256":          fp.SoMetaSHA256[defaultArch],
+		} {
+			if decoded, err := hex.DecodeString(hash); err != nil || len(decoded) != sha256.Size {
+				return fmt.Errorf("version %s has no valid %s", fp.AppVersion, name)
+			}
+		}
+	}
+	slices.SortFunc(fps, func(a, b APKFingerprint) int {
+		return cmp.Or(cmp.Compare(b.BuildNumber, a.BuildNumber), cmp.Compare(b.AppVersion, a.AppVersion))
+	})
+	apkFingerprints = fps
+	return nil
+}
+
+// RecommendedAppVersion returns the newest app version that there is a fingerprint for.
 func RecommendedAppVersion() string {
 	return apkFingerprints[0].AppVersion
 }
@@ -65,7 +119,7 @@ func fingerprintFor(appVersion string) APKFingerprint {
 func (fp APKFingerprint) generate(deviceID string, callsSeed int64, arch string) ([]byte, error) {
 	soHex, ok := fp.SoMetaSHA256[arch]
 	if !ok {
-		soHex = fp.SoMetaSHA256["arm64-v8a"]
+		soHex = fp.SoMetaSHA256[defaultArch]
 	}
 	certMeta, err1 := hex.DecodeString(fp.CertificateMetaSHA256)
 	dexMeta, err2 := hex.DecodeString(fp.DexMetaSHA256)

@@ -135,6 +135,13 @@ func (e *Error) MayBeInvalidToken() bool {
 	return !e.IsRateLimit() && containsAny(strings.ToLower(e.Code), "token", "auth", "session", "login", "logout")
 }
 
+// MayBeOldVersion returns true if MAX may have refused the app version that the bridge presents. MAX's
+// code for that isn't known, but apart from that the handshake contains nothing that could be wrong.
+func (e *Error) MayBeOldVersion() bool {
+	return !e.IsRateLimit() && (e.Opcode == OpSessionInit && !strings.Contains(strings.ToLower(e.Code), "server") ||
+		containsAny(strings.ToLower(e.Code), "version", "outdated", "update"))
+}
+
 // UserAgent is the user agent object sent in the session init handshake.
 type UserAgent struct {
 	DeviceType      string `json:"deviceType"`

@@ -15,7 +15,7 @@ import (
 
 	"maunium.net/go/mautrix/bridgev2"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 // ResolveIdentifier resolves a MAX user ID or phone number (+7...) and optionally creates a DM portal.

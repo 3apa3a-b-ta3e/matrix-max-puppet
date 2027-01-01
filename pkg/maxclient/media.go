@@ -35,7 +35,7 @@ var ErrMediaTooLarge = errors.New("media is too large")
 // do sends a request to a media or upload link. Those carry their access rights in the query, so
 // it's left out of the errors, which end up in logs and rooms.
 func (c *Client) do(req *http.Request) (*http.Response, error) {
-	resp, err := c.http.Do(req)
+	resp, err := c.media.Do(req)
 	return resp, withoutQueries(err)
 }
 

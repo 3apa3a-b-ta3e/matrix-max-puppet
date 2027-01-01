@@ -1,4 +1,4 @@
-module matrix-max-puppet
+module github.com/3apa3a-b-ta3e/matrix-max-puppet
 
 go 1.26.0
 
