@@ -9,6 +9,7 @@ package maxclient
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -70,6 +71,9 @@ type Frame struct {
 	Seq     int64           `json:"seq"`
 	Opcode  Opcode          `json:"opcode"`
 	Payload json.RawMessage `json:"payload,omitempty"`
+
+	// err is why the payload could not be decoded.
+	err error
 }
 
 // Error is an error returned by the server (frame with cmd=3).
@@ -90,6 +94,17 @@ func (e *Error) Error() string {
 		msg = e.Title
 	}
 	return fmt.Sprintf("max api error %s (opcode %d): %s", e.Code, e.Opcode, msg)
+}
+
+// UserMessage returns what MAX wants the user to read about the error, "" if it says nothing.
+func (e *Error) UserMessage() string {
+	return cmp.Or(e.LocalizedMessage, e.Title, e.Message)
+}
+
+// IsExpired returns true if the error looks as if a login attempt is over, and not as if a code or
+// password was wrong.
+func (e *Error) IsExpired() bool {
+	return containsAny(strings.ToLower(e.Code), "expire", "track", "token", "session", "not.found", "block")
 }
 
 // IsInvalidToken returns true if MAX said that the session token used to log in is no longer valid
@@ -260,6 +275,24 @@ func (c *Chat) ParticipantIDs() []int64 {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+// AdminIDs returns the user IDs of the owner and the admins, as far as they are known.
+func (c *Chat) AdminIDs() []int64 {
+	var ids []int64
+	if c.Owner != 0 {
+		ids = append(ids, int64(c.Owner))
+	}
+	for _, id := range c.Admins {
+		ids = append(ids, int64(id))
+	}
+	for key := range c.AdminParticipants {
+		if id, err := strconv.ParseInt(key, 10, 64); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // IsAdmin returns true if the given user is the owner or an admin of the chat.

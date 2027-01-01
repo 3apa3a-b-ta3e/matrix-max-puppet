@@ -37,15 +37,12 @@ const (
 	flagZstd = 0xFF
 )
 
-var zstdReader, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+var zstdReader, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(maxDecompressed))
 
 func zstdDecompress(src []byte) ([]byte, error) {
-	out, err := zstdReader.DecodeAll(src, make([]byte, 0, len(src)*4))
+	out, err := zstdReader.DecodeAll(src, make([]byte, 0, min(len(src)*4, maxDecompressed)))
 	if err != nil {
 		return nil, fmt.Errorf("zstd: %w", err)
-	}
-	if len(out) > maxDecompressed {
-		return nil, errors.New("zstd: output too large")
 	}
 	return out, nil
 }
@@ -79,6 +76,8 @@ func encodeFrameRaw(cmd Command, seq int64, opcode Opcode, payload []byte) ([]by
 // DecodeFrame decodes a binary frame, for fake servers in other packages' tests.
 func DecodeFrame(data []byte) (*Frame, error) { return decodeFrame(data) }
 
+// decodeFrame decodes a binary frame. If only its payload can't be decoded, it returns the frame without
+// one and the error, so that the request the frame answers can be told.
 func decodeFrame(data []byte) (*Frame, error) {
 	if len(data) < frameHeaderSize {
 		return nil, errors.New("frame shorter than header")
@@ -95,24 +94,24 @@ func decodeFrame(data []byte) (*Frame, error) {
 		return frame, nil
 	}
 	if frameHeaderSize+length > len(data) {
-		return nil, fmt.Errorf("frame payload truncated (%d > %d)", length, len(data)-frameHeaderSize)
+		return frame, fmt.Errorf("frame payload truncated (%d > %d)", length, len(data)-frameHeaderSize)
 	}
 	payload := data[frameHeaderSize : frameHeaderSize+length]
 	switch {
 	case factor == flagZstd:
 		var err error
 		if payload, err = zstdDecompress(payload); err != nil {
-			return nil, err
+			return frame, err
 		}
 	case factor > 0:
 		var err error
 		if payload, err = lz4DecompressBlock(payload, min(length*factor, maxDecompressed)); err != nil {
-			return nil, err
+			return frame, err
 		}
 	}
 	js, err := msgpackToJSON(payload)
 	if err != nil {
-		return nil, err
+		return frame, err
 	}
 	frame.Payload = js
 	return frame, nil

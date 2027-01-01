@@ -8,9 +8,11 @@
 package connector
 
 import (
+	"fmt"
 	"testing"
 
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"matrix-max-puppet/pkg/maxclient"
 )
@@ -45,12 +47,18 @@ func TestFormatToMatrix(t *testing.T) {
 			},
 			"<strong>ab</strong><strong><em>cd</em></strong><em>ef</em>",
 		},
+		{
+			"mention",
+			"hi Алиса",
+			[]maxclient.Element{{Type: maxclient.ElementUserMention, From: 3, Length: 5, EntityID: 45}},
+			`hi <a href="https://matrix.to/#/@max_45:k">Алиса</a>`,
+		},
 		{"escaping and newlines", "a<b>\nc", []maxclient.Element{{Type: maxclient.ElementStrong, From: 0, Length: 1}}, "<strong>a</strong>&lt;b&gt;<br>c"},
 		{"out of range element is ignored", "abc", []maxclient.Element{{Type: maxclient.ElementStrong, From: 10, Length: 2}}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			content := formatToMatrix(tt.text, tt.elements, nil)
+			content := formatToMatrix(tt.text, tt.elements, func(userID int64) id.UserID { return id.UserID(fmt.Sprintf("@max_%d:k", userID)) })
 			if content.Body != tt.text {
 				t.Errorf("body = %q, want %q", content.Body, tt.text)
 			}
@@ -72,10 +80,21 @@ func TestMatrixToMax(t *testing.T) {
 		{"utf16", "😀 <i>привет</i>", "😀 привет", []maxclient.Element{{Type: maxclient.ElementEmphasized, From: 3, Length: 6}}},
 		{"br and paragraphs", "<p>one</p>\n<p>two<br>three</p>", "one\ntwo\nthree", nil},
 		{"link", `<a href="https://max.ru">site</a>`, "site", []maxclient.Element{{Type: maxclient.ElementLink, From: 0, Length: 4, Attributes: &maxclient.ElementAttributes{URL: "https://max.ru"}}}},
-		{"mention is plain", `hi <a href="https://matrix.to/#/@a:b.c">Alice</a>`, "hi Alice", nil},
+		{"mention", `😀 <a href="https://matrix.to/#/@max_45:k">Али<b>са</b></a>!`, "😀 Алиса!",
+			[]maxclient.Element{{Type: maxclient.ElementStrong, From: 6, Length: 2}, {Type: maxclient.ElementUserMention, From: 3, Length: 5, EntityID: 45}}},
+		{"mention by matrix: link", `<a href="matrix:u/max_45:k?action=chat">Alice</a>`, "Alice", []maxclient.Element{{Type: maxclient.ElementUserMention, Length: 5, EntityID: 45}}},
+		{"mention of someone without MAX", `hi <a href="https://matrix.to/#/@a:b.c">Alice</a>`, "hi Alice", nil},
+		{"link to a room", `see <a href="https://matrix.to/#/!a:b.c?via=b.c">there</a>`, "see there", nil},
+		{"broken link to Matrix", `see <a href="https://matrix.to/#/%zz">there</a>`, "see there", nil},
 		{"reply fallback stripped", `<mx-reply><blockquote>old</blockquote></mx-reply>new`, "new", nil},
 		{"list", "<ul><li>a</li><li>b</li></ul>", "• a\n• b", nil},
 		{"code block", "<pre><code>x\ny</code></pre>", "x\ny", []maxclient.Element{{Type: maxclient.ElementCode, From: 0, Length: 3}}},
+	}
+	maxUser := func(userID id.UserID) int64 {
+		if userID == "@max_45:k" {
+			return 45
+		}
+		return 0
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,7 +103,7 @@ func TestMatrixToMax(t *testing.T) {
 				Body:          "fallback",
 				Format:        event.FormatHTML,
 				FormattedBody: tt.html,
-			})
+			}, maxUser)
 			if text != tt.wantText {
 				t.Errorf("text = %q, want %q", text, tt.wantText)
 			}
@@ -93,7 +112,7 @@ func TestMatrixToMax(t *testing.T) {
 			}
 			for i := range els {
 				got, want := els[i], tt.wantEls[i]
-				if got.Type != want.Type || got.From != want.From || got.Length != want.Length {
+				if got.Type != want.Type || got.From != want.From || got.Length != want.Length || got.EntityID != want.EntityID {
 					t.Errorf("element %d = %+v, want %+v", i, got, want)
 				}
 				if (got.Attributes == nil) != (want.Attributes == nil) ||
@@ -106,7 +125,7 @@ func TestMatrixToMax(t *testing.T) {
 }
 
 func TestMatrixToMaxPlain(t *testing.T) {
-	text, els := matrixToMax(&event.MessageEventContent{MsgType: event.MsgText, Body: "just text"})
+	text, els := matrixToMax(&event.MessageEventContent{MsgType: event.MsgText, Body: "just text"}, nil)
 	if text != "just text" || els != nil {
 		t.Errorf("got %q %v", text, els)
 	}

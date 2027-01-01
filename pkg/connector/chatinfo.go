@@ -42,6 +42,13 @@ func (mc *MaxClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (
 }
 
 func (mc *MaxClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
+	if chatID, ok := parseChatUserID(ghost.ID); ok {
+		chat, err := mc.getChat(ctx, chatID)
+		if err != nil {
+			return nil, err
+		}
+		return mc.chatToUserInfo(chat), nil
+	}
 	userID, err := parseUserID(ghost.ID)
 	if err != nil {
 		return nil, err
@@ -112,6 +119,11 @@ func (mc *MaxClient) chatToInfo(ctx context.Context, chat *maxclient.Chat) *brid
 			TotalMemberCount: chat.ParticipantsCount,
 			MemberMap:        make(bridgev2.ChatMemberMap, len(ids)+1),
 		}
+		if !isFull {
+			// Those who may write in a channel, which MAX may have left out of the members
+			ids = append(ids, chat.AdminIDs()...)
+		}
+		ids = append(ids, mc.selfID)
 		for _, id := range ids {
 			member := bridgev2.ChatMember{
 				EventSender: mc.makeSender(id),
@@ -124,16 +136,15 @@ func (mc *MaxClient) chatToInfo(ctx context.Context, chat *maxclient.Chat) *brid
 			}
 			members.MemberMap.Set(member)
 		}
-		// Make sure the logged-in user is always included.
-		if _, ok := members.MemberMap[makeUserID(mc.selfID)]; !ok {
-			members.MemberMap.Set(bridgev2.ChatMember{
-				EventSender: mc.makeSender(mc.selfID),
-				Membership:  event.MembershipJoin,
-			})
-		}
 		if chat.Type == maxclient.ChatTypeChannel {
-			// Only admins can post in channels.
+			// Only admins can post in channels, and the channel itself (see messageSender).
 			members.PowerLevels = &bridgev2.PowerLevelOverrides{EventsDefault: ptr(50)}
+			members.MemberMap.Set(bridgev2.ChatMember{
+				EventSender: bridgev2.EventSender{Sender: makeChatUserID(int64(chat.ID))},
+				Membership:  event.MembershipJoin,
+				PowerLevel:  ptr(50),
+				UserInfo:    mc.chatToUserInfo(chat),
+			})
 		}
 		info.Members = members
 	}
@@ -147,6 +158,15 @@ func (mc *MaxClient) chatToInfo(ctx context.Context, chat *maxclient.Chat) *brid
 		return true
 	}
 	return info
+}
+
+// chatToUserInfo returns the profile of a chat's ghost.
+func (mc *MaxClient) chatToUserInfo(chat *maxclient.Chat) *bridgev2.UserInfo {
+	return &bridgev2.UserInfo{
+		Name:   ptr(mc.main.Config.FormatDisplayname(&maxclient.User{ID: chat.ID, Names: []maxclient.Name{{Name: chat.Title, FirstName: chat.Title}}})),
+		Avatar: mc.makeAvatar(chat.IconURL(), ""),
+		IsBot:  ptr(false),
+	}
 }
 
 func (mc *MaxClient) userToInfo(user *maxclient.User) *bridgev2.UserInfo {

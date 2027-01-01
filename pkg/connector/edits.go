@@ -111,6 +111,7 @@ func setCaption(part *bridgev2.ConvertedMessagePart, text *event.MessageEventCon
 	content.Body = text.Body
 	content.Format = text.Format
 	content.FormattedBody = text.FormattedBody
+	content.Mentions = text.Mentions
 	if meta, ok := part.DBMetadata.(*MessageMetadata); ok {
 		meta.Caption = true
 	}

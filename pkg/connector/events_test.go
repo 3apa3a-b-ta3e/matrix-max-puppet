@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -164,6 +165,12 @@ func TestSlowChat(t *testing.T) {
 	tb.max.add(7, 1)
 	tb.connect()
 	n, _ := tb.expect("new room", 7, 0, 1, 1)
+	tb.max.say(8)
+	n8, _ := tb.expect("other room", 8, 0, 1, 1)
+	// Forget what kind of chat it is, so that the bridge has to ask for it
+	tb.client().chatCacheLock.Lock()
+	delete(tb.client().chatCache, 8)
+	tb.client().chatCacheLock.Unlock()
 	slow := make(chan struct{})
 	tb.max.mu.Lock()
 	tb.max.held[8] = slow
@@ -174,7 +181,7 @@ func TestSlowChat(t *testing.T) {
 	tb.max.say(7)
 	tb.expect("while chat 8 waits", 7, n, 2, 2)
 	close(slow)
-	tb.expect("after that", 8, 0, 1, 5)
+	tb.expect("after that", 8, n8, 2, 6)
 }
 
 // When events have to be dropped, the bridge reconnects and catches up.
@@ -214,12 +221,26 @@ func TestTooManyEvents(t *testing.T) {
 }
 
 // Many reactions to a message need one request.
+// reactionInfo is MAX's answer about the reactions on a message.
+func reactionInfo(msgID int64, own string, all ...string) map[string]any {
+	var counters []any
+	for _, emoji := range all {
+		counters = append(counters, map[string]any{"reaction": emoji, "count": 1})
+	}
+	info := map[string]any{"counters": counters, "totalCount": len(all)}
+	if own != "" {
+		info["yourReaction"] = own
+	}
+	return map[string]any{"messagesReactions": map[string]any{strconv.FormatInt(msgID, 10): info}}
+}
+
 func TestReactionBurst(t *testing.T) {
 	old := reactionDelay
 	reactionDelay = 200 * time.Millisecond
 	t.Cleanup(func() { reactionDelay = old })
 	tb := newTestBridge(t, 7)
 	msg := tb.max.add(7, 1)
+	tb.max.answers[maxclient.OpMsgGetReactions] = []any{reactionInfo(msg.ID, "", "👍")}
 	tb.connect()
 	n, _ := tb.expect("new room", 7, 0, 1, 1)
 	for i := range 30 {
@@ -417,7 +438,7 @@ func TestEditFromMatrix(t *testing.T) {
 		{name: "caption", content: event.MessageEventContent{MsgType: event.MsgVideo, Body: "look", FileName: "v.mp4"}, text: "look", media: true},
 		{name: "empty", content: event.MessageEventContent{MsgType: event.MsgText}, err: true},
 	} {
-		target := &database.Message{ID: makeMessageID(70), Metadata: &MessageMetadata{Attach: "PHOTO:1"}}
+		target := &database.Message{ID: makeMessageID(7, 70), Metadata: &MessageMetadata{Attach: "PHOTO:1"}}
 		err := tb.client().HandleMatrixEdit(context.Background(), &bridgev2.MatrixEdit{
 			MatrixEventBase: bridgev2.MatrixEventBase[*event.MessageEventContent]{
 				Content: &tc.content, Portal: &bridgev2.Portal{Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: makePortalID(7)}}},

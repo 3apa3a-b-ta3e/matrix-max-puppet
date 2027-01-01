@@ -217,9 +217,21 @@ func encodeInt(buf *bytes.Buffer, i int64) {
 	}
 }
 
+const (
+	// maxMsgpackDepth is how deep arrays and maps may be nested. What MAX sends has less than ten levels.
+	maxMsgpackDepth = 100
+	// maxMsgpackValues is how many values a frame may contain: each takes far more memory than its
+	// one byte or more in the frame.
+	maxMsgpackValues = 4 << 20
+	// maxPreallocated is for how many entries of an array or map memory is taken on its word alone.
+	maxPreallocated = 1024
+)
+
 type msgpackDecoder struct {
-	data []byte
-	pos  int
+	data   []byte
+	pos    int
+	depth  int
+	values int
 }
 
 func (d *msgpackDecoder) read(n int) ([]byte, error) {
@@ -244,6 +256,14 @@ func (d *msgpackDecoder) uint(n int) (uint64, error) {
 }
 
 func (d *msgpackDecoder) decode() (any, error) {
+	if d.depth > maxMsgpackDepth {
+		return nil, errors.New("msgpack: nested too deeply")
+	}
+	if d.values++; d.values > maxMsgpackValues {
+		return nil, errors.New("msgpack: too many values")
+	}
+	d.depth++
+	defer func() { d.depth-- }()
 	b, err := d.read(1)
 	if err != nil {
 		return nil, err
@@ -286,10 +306,10 @@ func (d *msgpackDecoder) decode() (any, error) {
 		return d.ext(int(n))
 	case 0xca:
 		v, err := d.uint(4)
-		return float64(math.Float32frombits(uint32(v))), err
+		return jsonFloat(float64(math.Float32frombits(uint32(v)))), err
 	case 0xcb:
 		v, err := d.uint(8)
-		return math.Float64frombits(v), err
+		return jsonFloat(math.Float64frombits(v)), err
 	case 0xcc, 0xcd, 0xce, 0xcf:
 		v, err := d.uint(1 << (c - 0xcc))
 		if err != nil {
@@ -335,6 +355,14 @@ func (d *msgpackDecoder) decode() (any, error) {
 	return nil, fmt.Errorf("msgpack: unsupported type byte 0x%02x", c)
 }
 
+// jsonFloat returns nil for the numbers that JSON doesn't have.
+func jsonFloat(f float64) any {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil
+	}
+	return f
+}
+
 func (d *msgpackDecoder) str(n int) (string, error) {
 	b, err := d.read(n)
 	return string(b), err
@@ -344,7 +372,7 @@ func (d *msgpackDecoder) array(n int) ([]any, error) {
 	if n > len(d.data)-d.pos {
 		return nil, errShortBuffer
 	}
-	arr := make([]any, 0, n)
+	arr := make([]any, 0, min(n, maxPreallocated))
 	for i := 0; i < n; i++ {
 		v, err := d.decode()
 		if err != nil {
@@ -359,7 +387,7 @@ func (d *msgpackDecoder) mapN(n int) (map[string]any, error) {
 	if n > len(d.data)-d.pos {
 		return nil, errShortBuffer
 	}
-	m := make(map[string]any, n)
+	m := make(map[string]any, min(n, maxPreallocated))
 	for i := 0; i < n; i++ {
 		k, err := d.decode()
 		if err != nil {
@@ -396,7 +424,7 @@ func (d *msgpackDecoder) ext(n int) (any, error) {
 		return nil, err
 	}
 	if int8(t[0]) == extBigInt {
-		inner := &msgpackDecoder{data: data}
+		inner := &msgpackDecoder{data: data, depth: d.depth}
 		return inner.decode()
 	}
 	// Unknown extension: keep the raw bytes.

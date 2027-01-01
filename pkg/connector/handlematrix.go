@@ -9,8 +9,10 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"matrix-max-puppet/pkg/maxclient"
 )
@@ -43,7 +46,7 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 
 	content := msg.Content
 	content.RemoveReplyFallback()
-	params.Text, params.Elements, err = matrixText(content)
+	params.Text, params.Elements, err = matrixText(content, mc.maxUsers(ctx, msg.Portal))
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +69,10 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	txnID := networkid.TransactionID(strconv.FormatInt(params.Cid, 10))
 	msg.AddPendingToIgnore(txnID)
 	sent, err := cli.SendMessage(ctx, params)
+	if plain, ok := withoutMentions(ctx, err, params.Elements); ok {
+		params.Elements = plain
+		sent, err = cli.SendMessage(ctx, params)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +91,7 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	return &bridgev2.MatrixMessageResponse{
 		DB: &database.Message{
 			Metadata:  meta,
-			ID:        makeMessageID(int64(sent.ID)),
+			ID:        makeMessageID(chatID, int64(sent.ID)),
 			SenderID:  makeUserID(mc.selfID),
 			Timestamp: timestamp,
 		},
@@ -92,15 +99,51 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	}, nil
 }
 
+// maxUsers returns a function that returns the MAX ID of a Matrix user in a room, 0 if they have none:
+// a ghost, or someone who uses the bridge and has the room through it.
+func (mc *MaxClient) maxUsers(ctx context.Context, portal *bridgev2.Portal) func(userID id.UserID) int64 {
+	return func(userID id.UserID) int64 {
+		if ghostID, ok := mc.main.Bridge.Matrix.ParseGhostMXID(userID); ok {
+			maxID, _ := parseUserID(ghostID) // not that of a chat's ghost
+			return maxID
+		}
+		if userID == mc.userLogin.UserMXID {
+			return mc.selfID
+		}
+		logins, err := mc.main.Bridge.DB.UserPortal.GetAllForUserInPortal(ctx, userID, portal.PortalKey)
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to find the MAX account of a mentioned user")
+		}
+		for _, login := range logins {
+			if maxID, err := strconv.ParseInt(string(login.LoginID), 10, 64); err == nil {
+				return maxID
+			}
+		}
+		return 0
+	}
+}
+
+// withoutMentions returns the elements without the mentions, and true if there are any and MAX has refused
+// them: a message that calls nobody is better than none.
+func withoutMentions(ctx context.Context, err error, elements []maxclient.Element) ([]maxclient.Element, bool) {
+	var apiErr *maxclient.Error
+	isMention := func(el maxclient.Element) bool { return el.Type == maxclient.ElementUserMention }
+	if !errors.As(err, &apiErr) || apiErr.IsRateLimit() || !slices.ContainsFunc(elements, isMention) {
+		return nil, false
+	}
+	zerolog.Ctx(ctx).Warn().Err(err).Msg("MAX refused a message with mentions, sending it again without them")
+	return slices.DeleteFunc(slices.Clone(elements), isMention), true
+}
+
 // matrixText returns the text of a Matrix message in MAX, which for media is the caption.
-func matrixText(content *event.MessageEventContent) (string, []maxclient.Element, error) {
+func matrixText(content *event.MessageEventContent, maxUser func(userID id.UserID) int64) (string, []maxclient.Element, error) {
 	switch {
 	case content.MsgType == event.MsgText, content.MsgType == event.MsgNotice:
-		text, elements := matrixToMax(content)
+		text, elements := matrixToMax(content, maxUser)
 		return text, elements, nil
 	case content.MsgType == event.MsgEmote:
 		const prefix = "* "
-		text, elements := matrixToMax(content)
+		text, elements := matrixToMax(content, maxUser)
 		for i := range elements {
 			elements[i].From += len(prefix)
 		}
@@ -109,7 +152,7 @@ func matrixText(content *event.MessageEventContent) (string, []maxclient.Element
 		if content.GetCaption() == "" {
 			return "", nil, nil // the body is the file name
 		}
-		text, elements := matrixToMax(content)
+		text, elements := matrixToMax(content, maxUser)
 		return text, elements, nil
 	case content.MsgType == event.MsgLocation:
 		return locationText(content), nil, nil
@@ -191,7 +234,7 @@ func (mc *MaxClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixE
 	}
 	content := msg.Content
 	content.RemoveReplyFallback()
-	text, elements, err := matrixText(content)
+	text, elements, err := matrixText(content, mc.maxUsers(ctx, msg.Portal))
 	if err != nil {
 		return err
 	}
@@ -199,8 +242,11 @@ func (mc *MaxClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixE
 	if text == "" && !isMedia {
 		return fmt.Errorf("empty message")
 	}
-	mc.markEditedFromMatrix(msgID)
+	mc.markEditedFromMatrix(makeMessageID(chatID, msgID))
 	edited, err := cli.EditMessage(ctx, chatID, msgID, text, elements, isMedia)
+	if plain, ok := withoutMentions(ctx, err, elements); ok {
+		edited, err = cli.EditMessage(ctx, chatID, msgID, text, plain, isMedia)
+	}
 	if err != nil {
 		return err
 	}

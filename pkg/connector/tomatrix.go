@@ -24,6 +24,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"matrix-max-puppet/pkg/maxclient"
 )
@@ -43,7 +44,7 @@ func (mc *MaxClient) convertMessageWith(
 		switch msg.Link.Type {
 		case maxclient.LinkTypeReply:
 			if msg.Link.Message.ID != 0 {
-				cm.ReplyTo = &networkid.MessageOptionalPartID{MessageID: makeMessageID(int64(msg.Link.Message.ID))}
+				cm.ReplyTo = &networkid.MessageOptionalPartID{MessageID: makeMessageID(int64(msg.ChatID), int64(msg.Link.Message.ID))}
 			}
 		case maxclient.LinkTypeForward:
 			fwd := msg.Link.Message
@@ -64,9 +65,10 @@ func (mc *MaxClient) convertMessageWith(
 		}
 	}
 
-	textContent := formatToMatrix(text, elements, mc.main.Bridge.Matrix)
+	textContent := formatToMatrix(text, elements, func(userID int64) id.UserID { return mc.matrixUser(portal, userID) })
 	if forwardHeader != "" {
 		textContent = addForwardHeader(textContent, forwardHeader)
+		textContent.Mentions = &event.Mentions{} // nobody is called by a forwarded message
 	}
 
 	var mediaParts []*bridgev2.ConvertedMessagePart
@@ -162,10 +164,24 @@ func textToHTML(text string) string {
 	return strings.ReplaceAll(html.EscapeString(text), "\n", "<br>")
 }
 
+// matrixUser returns who a MAX user is in a room: the Matrix user if it's the account of one who uses the
+// bridge, so that a mention reaches them, and the ghost otherwise.
+func (mc *MaxClient) matrixUser(portal *bridgev2.Portal, userID int64) id.UserID {
+	if userID == mc.selfID {
+		return mc.userLogin.UserMXID
+	}
+	if portal.Receiver == "" { // others who use the bridge may be in the room
+		if login := mc.main.Bridge.GetCachedUserLoginByID(makeUserLoginID(userID)); login != nil {
+			return login.UserMXID
+		}
+	}
+	return mc.main.Bridge.Matrix.FormatGhostMXID(makeUserID(userID))
+}
+
 // formatToMatrix converts MAX text with formatting elements to a Matrix message.
-// Element offsets are in UTF-16 code units.
-func formatToMatrix(text string, elements []maxclient.Element, matrix bridgev2.MatrixConnector) *event.MessageEventContent {
-	content := &event.MessageEventContent{MsgType: event.MsgText, Body: text}
+// Element offsets are in UTF-16 code units. matrixUser returns the Matrix ID for a mentioned MAX user.
+func formatToMatrix(text string, elements []maxclient.Element, matrixUser func(userID int64) id.UserID) *event.MessageEventContent {
+	content := &event.MessageEventContent{MsgType: event.MsgText, Body: text, Mentions: &event.Mentions{}}
 	if len(elements) == 0 || text == "" {
 		return content
 	}
@@ -180,6 +196,9 @@ func formatToMatrix(text string, elements []maxclient.Element, matrix bridgev2.M
 		}
 		end = min(end, n)
 		el.Length = end - start
+		if el.Type == maxclient.ElementUserMention && el.EntityID != 0 {
+			content.Mentions.Add(matrixUser(int64(el.EntityID)))
+		}
 		valid = append(valid, el)
 		boundaries = append(boundaries, start, end)
 	}
@@ -207,7 +226,7 @@ func formatToMatrix(text string, elements []maxclient.Element, matrix bridgev2.M
 		// Wrap each segment separately, which keeps the HTML valid even with overlapping ranges.
 		var open, closeTags []string
 		for _, el := range active {
-			o, c := elementTags(el, matrix)
+			o, c := elementTags(el, matrixUser)
 			if o == "" {
 				continue
 			}
@@ -223,7 +242,7 @@ func formatToMatrix(text string, elements []maxclient.Element, matrix bridgev2.M
 	return content
 }
 
-func elementTags(el maxclient.Element, matrix bridgev2.MatrixConnector) (string, string) {
+func elementTags(el maxclient.Element, matrixUser func(userID int64) id.UserID) (string, string) {
 	switch el.Type {
 	case maxclient.ElementStrong, maxclient.ElementHeading:
 		return "<strong>", "</strong>"
@@ -244,9 +263,8 @@ func elementTags(el maxclient.Element, matrix bridgev2.MatrixConnector) (string,
 			return fmt.Sprintf(`<a href="%s">`, html.EscapeString(el.Attributes.URL)), "</a>"
 		}
 	case maxclient.ElementUserMention:
-		if el.EntityID != 0 && matrix != nil {
-			mxid := matrix.FormatGhostMXID(makeUserID(int64(el.EntityID)))
-			return fmt.Sprintf(`<a href="%s">`, mxid.URI().MatrixToURL()), "</a>"
+		if el.EntityID != 0 {
+			return fmt.Sprintf(`<a href="%s">`, matrixUser(int64(el.EntityID)).URI().MatrixToURL()), "</a>"
 		}
 	}
 	return "", ""
@@ -463,7 +481,10 @@ func (mc *MaxClient) convertAttach(
 }
 
 func (mc *MaxClient) describeControl(ctx context.Context, msg *maxclient.Message, att *maxclient.Attach) string {
-	actor := mc.userDisplayName(ctx, int64(msg.Sender))
+	actor := "Someone"
+	if msg.Sender != 0 {
+		actor = mc.userDisplayName(ctx, int64(msg.Sender))
+	}
 	var targets []string
 	for _, id := range att.UserIDs {
 		targets = append(targets, mc.userDisplayName(ctx, int64(id)))
