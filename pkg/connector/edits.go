@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
@@ -23,6 +25,53 @@ import (
 
 	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
+
+// ownEdits are the edits made from Matrix in the last minute, to recognise their echoes from MAX. Edits
+// made on the phone in the same minute have another text. The zero value is ready.
+type ownEdits struct {
+	lock  sync.Mutex
+	edits []ownEdit
+}
+
+type ownEdit struct {
+	messageID networkid.MessageID
+	text      string
+	time      time.Time
+}
+
+const editEchoWindow = time.Minute
+
+func newOwnEdit(messageID networkid.MessageID, text string) ownEdit {
+	// MAX may change white space
+	return ownEdit{messageID, strings.Join(strings.Fields(text), " "), time.Now()}
+}
+
+// take removes an edit, and returns false if there's none like it. Old ones are dropped.
+func (o *ownEdits) take(edit ownEdit) bool {
+	o.edits = slices.DeleteFunc(o.edits, func(e ownEdit) bool { return edit.time.Sub(e.time) > editEchoWindow })
+	i := slices.IndexFunc(o.edits, func(e ownEdit) bool { return e.messageID == edit.messageID && e.text == edit.text })
+	if i >= 0 {
+		o.edits = slices.Delete(o.edits, i, i+1)
+	}
+	return i >= 0
+}
+
+// expect is called before an edit is sent to MAX. If that fails, the caller calls failed.
+func (o *ownEdits) expect(messageID networkid.MessageID, text string) (failed func()) {
+	edit := newOwnEdit(messageID, text)
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	_ = o.take(ownEdit{time: edit.time})
+	o.edits = append(o.edits, edit)
+	return func() { o.isEcho(messageID, text) }
+}
+
+// isEcho returns whether an edit from MAX is the echo of one from Matrix, each of which has one.
+func (o *ownEdits) isEcho(messageID networkid.MessageID, text string) bool {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	return o.take(newOwnEdit(messageID, text))
+}
 
 // An edit in MAX comes with the whole message. Its media is usually in the room already, so the
 // message parts in the database have the media's MAX ID and what was sent to Matrix for it. That

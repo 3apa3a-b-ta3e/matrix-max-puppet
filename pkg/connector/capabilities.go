@@ -17,7 +17,11 @@ import (
 const maxTextLength = 4000
 
 func (mc *MaxConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
-	return &bridgev2.NetworkGeneralCapabilities{}
+	return &bridgev2.NetworkGeneralCapabilities{
+		Provisioning: bridgev2.ProvisioningCapabilities{
+			ResolveIdentifier: bridgev2.ResolveIdentifierCapabilities{CreateDM: true, LookupPhone: true, ContactList: true},
+		},
+	}
 }
 
 var formattingCaps = event.FormattingFeatureMap{

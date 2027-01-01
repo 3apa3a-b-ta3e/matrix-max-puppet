@@ -168,9 +168,7 @@ func TestSlowChat(t *testing.T) {
 	tb.max.say(8)
 	n8, _ := tb.expect("other room", 8, 0, 1, 1)
 	// Forget what kind of chat it is, so that the bridge has to ask for it
-	tb.client().chatCacheLock.Lock()
-	delete(tb.client().chatCache, 8)
-	tb.client().chatCacheLock.Unlock()
+	tb.client().chats.remove(8)
 	slow := make(chan struct{})
 	tb.max.mu.Lock()
 	tb.max.held[8] = slow
@@ -196,9 +194,7 @@ func TestTooManyEvents(t *testing.T) {
 	tb.max.say(8)
 	n, _ := tb.expect("chat 8", 8, 0, 1, 1)
 
-	tb.client().chatCacheLock.Lock()
-	delete(tb.client().chatCache, 8)
-	tb.client().chatCacheLock.Unlock()
+	tb.client().chats.remove(8)
 	slow := make(chan struct{})
 	tb.max.mu.Lock()
 	tb.max.held[8] = slow

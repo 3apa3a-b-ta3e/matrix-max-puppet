@@ -436,6 +436,7 @@ func (pl *PhoneLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	}, nil
 }
 
+// normalizePhone returns a phone number in the international form.
 func normalizePhone(phone string) string {
 	digits := strings.Map(func(r rune) rune {
 		if r >= '0' && r <= '9' {
@@ -443,9 +444,12 @@ func normalizePhone(phone string) string {
 		}
 		return -1
 	}, phone)
-	// Russian numbers are often written as 8XXXXXXXXXX.
-	if len(digits) == 11 && digits[0] == '8' {
+	// Russian numbers are often written as 8XXXXXXXXXX or 9XXXXXXXXX. With a plus, it's another country.
+	switch plus := strings.HasPrefix(strings.TrimSpace(phone), "+"); {
+	case !plus && len(digits) == 11 && digits[0] == '8':
 		digits = "7" + digits[1:]
+	case !plus && len(digits) == 10 && digits[0] == '9':
+		digits = "7" + digits
 	}
 	return "+" + digits
 }

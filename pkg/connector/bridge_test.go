@@ -8,12 +8,15 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -310,11 +313,13 @@ type fakeMatrix struct {
 	rooms int
 
 	puppets bool // double puppeting is on
+	unread  []string
 	uploads int
 	sent    map[id.RoomID][]string
 	events  []sentEvent // the same with more details
 	created []*mautrix.ReqCreateRoom
 	states  []status.BridgeState
+	refused map[id.EventID]string
 }
 
 func (m *fakeMatrix) Init(*bridgev2.Bridge)       {}
@@ -348,7 +353,12 @@ func (m *fakeMatrix) SendBridgeStatus(_ context.Context, state *status.BridgeSta
 	m.states = append(m.states, *state)
 	return nil
 }
-func (m *fakeMatrix) SendMessageStatus(context.Context, *bridgev2.MessageStatus, *bridgev2.MessageStatusEventInfo) {
+func (m *fakeMatrix) SendMessageStatus(_ context.Context, status *bridgev2.MessageStatus, info *bridgev2.MessageStatusEventInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if status.InternalError != nil {
+		m.refused[info.SourceEventID] = status.InternalError.Error()
+	}
 }
 func (m *fakeMatrix) GetPowerLevels(context.Context, id.RoomID) (*event.PowerLevelsEventContent, error) {
 	return &event.PowerLevelsEventContent{}, nil
@@ -375,11 +385,38 @@ type fakeIntent struct {
 
 func (i *fakeIntent) GetMXID() id.UserID   { return i.mxid }
 func (i *fakeIntent) IsDoublePuppet() bool { return false }
-func (i *fakeIntent) UploadMedia(_ context.Context, _ id.RoomID, data []byte, _, _ string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
+func (i *fakeIntent) UploadMediaStream(_ context.Context, _ id.RoomID, _ int64, _ bool, cb bridgev2.FileStreamCallback) (id.ContentURIString, *event.EncryptedFileInfo, error) {
+	var data bytes.Buffer
+	if _, err := cb(&data); err != nil {
+		return "", nil, bridgev2.CallbackError{Type: "write", Wrapped: err}
+	}
 	i.m.mu.Lock()
 	defer i.m.mu.Unlock()
 	i.m.uploads++
-	return id.ContentURIString(fmt.Sprintf("mxc://k/%d-%s", i.m.uploads, data)), nil, nil
+	return id.ContentURIString(fmt.Sprintf("mxc://k/%d-%s", i.m.uploads, data.Bytes())), nil, nil
+}
+
+// DownloadMediaToFile has files whose contents are the last part of their addresses.
+func (i *fakeIntent) DownloadMediaToFile(_ context.Context, uri id.ContentURIString, _ *event.EncryptedFileInfo, _ bool, callback func(*os.File) error) error {
+	data := strings.TrimPrefix(string(uri), "mxc://k/")
+	if data == "gone" {
+		return errors.New("not found")
+	}
+	file, err := os.CreateTemp("", "max-test-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+	}()
+	if _, err = file.WriteString(data); err != nil {
+		return err
+	}
+	if err = callback(file); err != nil {
+		return bridgev2.CallbackError{Type: "read", Wrapped: err}
+	}
+	return nil
 }
 func (i *fakeIntent) SendMessage(_ context.Context, roomID id.RoomID, evtType event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	i.m.mu.Lock()
@@ -424,6 +461,12 @@ func (i *fakeIntent) EnsureJoined(context.Context, id.RoomID, ...bridgev2.Ensure
 	return nil
 }
 func (i *fakeIntent) MarkRead(context.Context, id.RoomID, id.EventID, time.Time) error { return nil }
+func (i *fakeIntent) MarkUnread(_ context.Context, roomID id.RoomID, unread bool) error {
+	i.m.mu.Lock()
+	defer i.m.mu.Unlock()
+	i.m.unread = append(i.m.unread, fmt.Sprint(i.mxid, roomID, unread))
+	return nil
+}
 
 type testBridge struct {
 	t      *testing.T
@@ -442,7 +485,7 @@ func newTestBridge(t *testing.T, listed ...int64) *testBridge {
 			held: map[int64]chan struct{}{}, got: map[maxclient.Opcode][]gotRequest{},
 			info: map[int64]map[string]any{}, answers: map[maxclient.Opcode][]any{},
 			before: map[maxclient.Opcode]func(gotRequest){}},
-		matrix: &fakeMatrix{sent: map[id.RoomID][]string{}},
+		matrix: &fakeMatrix{sent: map[id.RoomID][]string{}, refused: map[id.EventID]string{}},
 	}
 	srv := httptest.NewServer(tb.max)
 	log := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
