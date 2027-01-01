@@ -483,10 +483,35 @@ type testBridge struct {
 	login  *bridgev2.UserLogin
 }
 
+// Set once for all tests: stopping a bridge doesn't wait for the events that its portals are
+// handling, so one of them may still read this while the next test starts.
+func init() { historyRetryDelay = 10 * time.Millisecond }
+
+// testLog writes to the log of a test until it ends. An event that is still being handled then may
+// log that it failed, and logging to a test that has ended panics.
+type testLog struct {
+	mu    sync.Mutex
+	t     *testing.T
+	ended bool
+}
+
+func (l *testLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.ended {
+		l.t.Logf("%s", bytes.TrimSpace(p))
+	}
+	return len(p), nil
+}
+
+func (l *testLog) end() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ended = true
+}
+
 func newTestBridge(t *testing.T, listed ...int64) *testBridge {
 	t.Helper()
-	old := historyRetryDelay
-	historyRetryDelay = 10 * time.Millisecond
 	tb := &testBridge{t: t,
 		max: &fakeMAX{t: t, history: map[int64][]maxMessage{}, listed: listed, pageSize: 100, age: time.Hour,
 			held: map[int64]chan struct{}{}, got: map[maxclient.Opcode][]gotRequest{},
@@ -495,7 +520,8 @@ func newTestBridge(t *testing.T, listed ...int64) *testBridge {
 		matrix: &fakeMatrix{sent: map[id.RoomID][]string{}, refused: map[id.EventID]string{}},
 	}
 	srv := httptest.NewServer(tb.max)
-	log := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
+	logs := &testLog{t: t}
+	log := zerolog.New(logs).Level(zerolog.WarnLevel)
 	db, err := dbutil.NewFromConfig("test", dbutil.Config{PoolConfig: dbutil.PoolConfig{
 		Type: "sqlite3-fk-wal", URI: "file:" + filepath.Join(t.TempDir(), "test.db") + "?_txlock=immediate", MaxOpenConns: 1, MaxIdleConns: 1,
 	}}, dbutil.ZeroLogger(log))
@@ -526,7 +552,7 @@ func newTestBridge(t *testing.T, listed ...int64) *testBridge {
 		tb.br.Stop()
 		srv.CloseClientConnections()
 		srv.Close()
-		historyRetryDelay = old
+		logs.end()
 	})
 	return tb
 }
