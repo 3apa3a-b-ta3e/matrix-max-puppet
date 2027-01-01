@@ -37,6 +37,8 @@ the database any more, so make a backup first.
   `ping_interval_seconds` under 5 or over 300.
 - After a rate limit or an unknown error the session is kept, and the login is tried again later.
 - The Go module is `github.com/3apa3a-b-ta3e/matrix-max-puppet`.
+- Go 1.27 is needed to build the bridge. The image is based on Alpine 3.25, and mautrix-go is 0.34: it
+  adds to the database at the first start, and versions from before can still use it.
 
 **Fixed**
 - Messages from different chats with the same ID were mixed up.
