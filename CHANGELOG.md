@@ -21,6 +21,10 @@ the database any more, so make a backup first.
 - Chats marked as unread in MAX, and changes of your own name there.
 - The log says what events look like that the bridge doesn't know, without their contents.
 - `start-chat` takes Russian mobile numbers without `+7`. Clients can show the MAX address book.
+- Voice messages from Matrix are voice messages in MAX.
+- Names, topics, pictures and members of groups and channels can be changed from Matrix, and new groups
+  made with `create-group`. **Note:** until now, such changes only happened in the Matrix room. Now they
+  change the chat in MAX for everyone, so removing someone from the room removes them from the group.
 
 **Changed**
 - After a reconnect, only the chats in which something has happened are synced. Pauses are random, and
@@ -36,6 +40,8 @@ the database any more, so make a backup first.
 **Fixed**
 - Messages from different chats with the same ID were mixed up.
 - Events of a chat could be handled in the wrong order, and many reactions caused as many requests.
+- Voice messages and stickers from Matrix were refused, and so were images and videos in formats like
+  HEIC and MKV.
 - Edits fetched and sent the same media again.
 - The size limit only applied to files from Matrix if the client gave their size correctly. Empty files
   are refused now.

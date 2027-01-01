@@ -318,6 +318,7 @@ type fakeMatrix struct {
 	sent    map[id.RoomID][]string
 	events  []sentEvent // the same with more details
 	created []*mautrix.ReqCreateRoom
+	deleted []id.RoomID
 	states  []status.BridgeState
 	refused map[id.EventID]string
 }
@@ -451,6 +452,12 @@ func (i *fakeIntent) CreateRoom(_ context.Context, req *mautrix.ReqCreateRoom) (
 	i.m.rooms++
 	i.m.created = append(i.m.created, req)
 	return id.RoomID(fmt.Sprintf("!%d:k", i.m.rooms)), nil
+}
+func (i *fakeIntent) DeleteRoom(_ context.Context, roomID id.RoomID, _ bool) error {
+	i.m.mu.Lock()
+	defer i.m.mu.Unlock()
+	i.m.deleted = append(i.m.deleted, roomID)
+	return nil
 }
 func (i *fakeIntent) SetDisplayName(context.Context, string) error              { return nil }
 func (i *fakeIntent) SetAvatarURL(context.Context, id.ContentURIString) error   { return nil }

@@ -54,6 +54,17 @@ func VideoAttach(videoID Int, token string) SendAttach {
 	return SendAttach{"_type": AttachVideo, "videoId": videoID, "token": token}
 }
 
+// VoiceAttach is a voice message. wave is how loud it is over its length, in 80 bytes.
+func VoiceAttach(voiceID Int, token string, duration time.Duration, wave []byte) SendAttach {
+	attach := SendAttach{"_type": AttachAudio, "duration": duration.Milliseconds(), "wave": wave}
+	if token != "" {
+		attach["token"] = token
+	} else {
+		attach["audioId"] = voiceID
+	}
+	return attach
+}
+
 // SendMessageParams are the parameters for SendMessage.
 type SendMessageParams struct {
 	ChatID   int64
@@ -74,9 +85,9 @@ func (c *Client) SendMessage(ctx context.Context, params SendMessageParams) (*Me
 	if elements == nil {
 		elements = []Element{}
 	}
-	attaches := params.Attaches
-	if attaches == nil {
-		attaches = []SendAttach{}
+	attaches := make([]any, len(params.Attaches))
+	for i, attach := range params.Attaches {
+		attaches[i] = map[string]any(attach)
 	}
 	msg := map[string]any{
 		"text":     params.Text,
@@ -96,7 +107,7 @@ func (c *Client) SendMessage(ctx context.Context, params SendMessageParams) (*Me
 	var err error
 	// Uploaded files may need a moment to be processed before they can be sent.
 	for attempt := 0; attempt < 10; attempt++ {
-		resp, err = c.Request(ctx, OpMsgSend, payload)
+		resp, err = c.RequestRaw(ctx, OpMsgSend, payload) // a voice message has bytes
 		var apiErr *Error
 		if errors.As(err, &apiErr) && apiErr.Code == "attachment.not.ready" {
 			select {
@@ -290,6 +301,73 @@ func (c *Client) ListChats(ctx context.Context, marker int64) ([]*Chat, error) {
 		return nil, err
 	}
 	return resp.Chats, nil
+}
+
+// ChatUpdate is what to change about a group or channel: nil leaves it as it is.
+type ChatUpdate struct {
+	Title       *string `json:"theme,omitempty"`
+	Description *string `json:"description,omitempty"`
+	PhotoToken  *string `json:"photoToken,omitempty"`
+}
+
+// UpdateChat changes a group or channel, and returns it as it is then (nil if MAX doesn't send it).
+func (c *Client) UpdateChat(ctx context.Context, chatID int64, update ChatUpdate) (*Chat, error) {
+	return c.requestChat(ctx, OpChatUpdate, struct {
+		ChatID int64 `json:"chatId"`
+		ChatUpdate
+	}{chatID, update})
+}
+
+// AddMembers adds users to a group or channel. They see what was written before.
+func (c *Client) AddMembers(ctx context.Context, chatID int64, userIDs ...int64) (*Chat, error) {
+	return c.requestChat(ctx, OpChatMembersUpdate, map[string]any{
+		"chatId": chatID, "userIds": userIDs, "operation": "add", "showHistory": true})
+}
+
+// RemoveMembers removes users from a group or channel. What they wrote stays.
+func (c *Client) RemoveMembers(ctx context.Context, chatID int64, userIDs ...int64) (*Chat, error) {
+	return c.requestChat(ctx, OpChatMembersUpdate, map[string]any{
+		"chatId": chatID, "userIds": userIDs, "operation": "remove", "cleanMsgPeriod": 0})
+}
+
+// LeaveChat leaves a group or channel.
+func (c *Client) LeaveChat(ctx context.Context, chatID int64) error {
+	_, err := c.Request(ctx, OpChatLeave, map[string]any{"chatId": chatID})
+	return err
+}
+
+// CreateGroup makes a group with these users and yourself.
+func (c *Client) CreateGroup(ctx context.Context, title string, userIDs []int64) (*Chat, error) {
+	if userIDs == nil {
+		userIDs = []int64{}
+	}
+	chat, err := c.requestChat(ctx, OpMsgSend, map[string]any{
+		"message": map[string]any{
+			"cid": NextCid(),
+			"attaches": []SendAttach{{
+				"_type": AttachControl, "event": "new", "chatType": ChatTypeChat, "title": title, "userIds": userIDs,
+			}},
+		},
+		"notify": true,
+	})
+	if err == nil && chat == nil {
+		err = errors.New("MAX's answer doesn't have the new group")
+	}
+	return chat, err
+}
+
+// requestChat makes a request that is answered with a chat.
+func (c *Client) requestChat(ctx context.Context, opcode Opcode, payload any) (*Chat, error) {
+	var resp struct {
+		Chat *Chat `json:"chat"`
+	}
+	if err := c.RequestInto(ctx, opcode, payload, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Chat == nil || resp.Chat.ID == 0 {
+		return nil, nil
+	}
+	return resp.Chat, nil
 }
 
 // GetContacts fetches user info for the given user IDs.

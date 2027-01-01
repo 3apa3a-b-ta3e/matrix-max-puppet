@@ -34,6 +34,8 @@ const (
 	OpChatHistory Opcode = 49
 	OpChatMark    Opcode = 50
 	OpChatsList   Opcode = 53
+	OpChatUpdate  Opcode = 55
+	OpChatLeave   Opcode = 58
 	OpChatMembers Opcode = 59
 
 	OpMsgSend       Opcode = 64
@@ -42,6 +44,8 @@ const (
 	OpMsgEdit       Opcode = 67
 	OpMsgGet        Opcode = 71
 	OpChatSubscribe Opcode = 75
+
+	OpChatMembersUpdate Opcode = 77
 
 	OpPhotoUpload  Opcode = 80
 	OpVideoUpload  Opcode = 82
