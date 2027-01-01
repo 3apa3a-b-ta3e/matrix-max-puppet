@@ -21,7 +21,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 // Catching up on the messages missed while the bridge was disconnected starts at the last bridged

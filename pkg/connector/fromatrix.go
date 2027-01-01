@@ -17,7 +17,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 // matrixToMax converts a Matrix message body to MAX text with formatting elements. maxUser returns the

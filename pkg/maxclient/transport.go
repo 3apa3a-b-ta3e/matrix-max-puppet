@@ -18,6 +18,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
@@ -89,6 +91,53 @@ type tcpTransport struct {
 	br   *bufio.Reader
 }
 
+// maxRoots returns the system's root certificates and the Russian one. Only for MAX's own hosts.
+func maxRoots() *x509.CertPool {
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	}
+	roots.AppendCertsFromPEM(russianRootCA)
+	return roots
+}
+
+// mediaTransport sends requests to MAX's own hosts with the Russian root certificate as well, which
+// some of its file servers need (fd2.oneme.ru). All others, and a proxy, need an ordinary certificate.
+type mediaTransport struct {
+	max, others *http.Transport
+}
+
+func newMediaTransport(others *http.Transport, proxyURL *url.URL) *mediaTransport {
+	t := &mediaTransport{max: others.Clone(), others: others}
+	t.max.TLSClientConfig = &tls.Config{RootCAs: maxRoots(), MinVersion: tls.VersionTLS12}
+	if proxyURL != nil {
+		// http.Transport would take the same root certificates for the connection to the proxy
+		t.max.Proxy = nil
+		t.max.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+			return dialViaProxy(ctx, proxyURL, addr)
+		}
+	}
+	return t
+}
+
+func (t *mediaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "https" && isMAXHost(req.URL.Hostname()) {
+		return t.max.RoundTrip(req)
+	}
+	return t.others.RoundTrip(req)
+}
+
+var maxDomains = []string{"oneme.ru", "max.ru"}
+
+func isMAXHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return slices.ContainsFunc(maxDomains, func(domain string) bool {
+		return host == domain || strings.HasSuffix(host, "."+domain)
+	})
+}
+
 // dialTimeout limits connecting to the mobile endpoint, through a proxy or not, and then the TLS
 // handshake.
 var dialTimeout = 30 * time.Second
@@ -96,15 +145,10 @@ var dialTimeout = 30 * time.Second
 func dialTCP(ctx context.Context, cfg *Config, proxyURL *url.URL) (*tcpTransport, error) {
 	addr := net.JoinHostPort(cfg.TCPHost, fmt.Sprintf("%d", cfg.TCPPort))
 
-	roots, err := x509.SystemCertPool()
-	if err != nil || roots == nil {
-		roots = x509.NewCertPool()
-	}
-	roots.AppendCertsFromPEM(russianRootCA)
-
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	var rawConn net.Conn
+	var err error
 	if proxyURL != nil {
 		rawConn, err = dialViaProxy(dialCtx, proxyURL, addr)
 	} else {
@@ -116,7 +160,7 @@ func dialTCP(ctx context.Context, cfg *Config, proxyURL *url.URL) (*tcpTransport
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName: cfg.TCPHost,
-		RootCAs:    roots,
+		RootCAs:    maxRoots(),
 		MinVersion: tls.VersionTLS12,
 	})
 	tlsCtx, cancelTLS := context.WithTimeout(ctx, dialTimeout)

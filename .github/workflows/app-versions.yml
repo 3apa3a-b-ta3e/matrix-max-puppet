@@ -1,0 +1,52 @@
+name: App versions
+
+# MAX accepts only recent versions of its Android app, and phone logins need hashes of the one that the
+# bridge presents. Every Monday this compares pkg/maxclient/fingerprints.json with PyMax's file, and
+# opens an issue when PyMax knows a newer version. Nothing is changed automatically.
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare with PyMax
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: PyMax has newer versions of the Android app
+        run: |
+          set -euo pipefail
+          # The script lets only version numbers and hashes through
+          versions=$(./update-fingerprints.sh)
+          echo "$versions" | tee -a "$GITHUB_STEP_SUMMARY"
+          if git diff --quiet -- pkg/maxclient/fingerprints.json; then
+            echo "Nothing new" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          body="The newest version in \`pkg/maxclient/fingerprints.json\`:
+
+          \`\`\`
+          $versions
+          \`\`\`
+
+          Run \`./update-fingerprints.sh\`, try a phone login, and release. Until then the newer file can be used with \`connection.fingerprints_file\`."
+          body=$(sed 's/^          //' <<<"$body")
+          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq "map(select(.title == env.TITLE)) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f body="$body" --jq .html_url
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$TITLE" -f body="$body" --jq .html_url
+          fi

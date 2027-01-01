@@ -10,6 +10,7 @@ package connector
 import (
 	_ "embed"
 	"fmt"
+	"os"
 	"strings"
 	"text/template"
 	"time"
@@ -17,7 +18,7 @@ import (
 	up "go.mau.fi/util/configupgrade"
 	"maunium.net/go/mautrix/bridgev2"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 //go:embed example-config.yaml
@@ -32,6 +33,7 @@ type ConnectionConfig struct {
 	Timezone            string `yaml:"timezone"`
 	Proxy               string `yaml:"proxy"`
 	PingIntervalSeconds int    `yaml:"ping_interval_seconds"`
+	FingerprintsFile    string `yaml:"fingerprints_file"`
 }
 
 type Config struct {
@@ -55,6 +57,15 @@ func (mc *MaxConnector) ValidateConfig() error {
 	}
 	if _, err = maxclient.ParseProxy(mc.Config.Connection.Proxy); err != nil {
 		return fmt.Errorf("network.connection.proxy: %w", err)
+	}
+	if path := mc.Config.Connection.FingerprintsFile; path != "" {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = maxclient.SetFingerprints(data)
+		}
+		if err != nil {
+			return fmt.Errorf("network.connection.fingerprints_file: %w", err)
+		}
 	}
 	if mc.Config.ChatSyncLimit < 0 {
 		mc.Config.ChatSyncLimit = 0
@@ -115,15 +126,26 @@ func (c *Config) clientConfig(deviceID, instanceID string, mobile bool) maxclien
 	return cfg
 }
 
+// formerDefaults are the values that an earlier version wrote into new configs. They were never chosen
+// by anyone, so the built-in ones take their place.
+var formerDefaults = map[string]string{
+	"app_version": "26.11.11",
+	"user_agent":  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+}
+
 func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "connection", "websocket_url")
 	helper.Copy(up.Str, "connection", "origin")
-	helper.Copy(up.Str, "connection", "app_version")
-	helper.Copy(up.Str, "connection", "user_agent")
+	for _, key := range []string{"app_version", "user_agent"} {
+		if value, _ := helper.Get(up.Str, "connection", key); value != formerDefaults[key] {
+			helper.Copy(up.Str|up.Null, "connection", key)
+		}
+	}
 	helper.Copy(up.Str, "connection", "locale")
 	helper.Copy(up.Str, "connection", "timezone")
 	helper.Copy(up.Str|up.Null, "connection", "proxy")
 	helper.Copy(up.Int, "connection", "ping_interval_seconds")
+	helper.Copy(up.Str|up.Null, "connection", "fingerprints_file")
 	helper.Copy(up.Str, "displayname_template")
 	helper.Copy(up.Int, "chat_sync_limit")
 	helper.Copy(up.Int, "max_member_sync")

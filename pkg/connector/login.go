@@ -24,7 +24,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
 
-	"matrix-max-puppet/pkg/maxclient"
+	"github.com/3apa3a-b-ta3e/matrix-max-puppet/pkg/maxclient"
 )
 
 const (
@@ -168,7 +168,7 @@ func (bl *baseLogin) connect(ctx context.Context) error {
 	}
 	if err := cli.Handshake(ctx); err != nil {
 		cli.Close()
-		return fmt.Errorf("MAX handshake failed: %w", err)
+		return loginError("MAX handshake failed", err)
 	}
 	bl.clientLock.Lock()
 	defer bl.clientLock.Unlock()
@@ -198,6 +198,8 @@ func loginError(what string, err error) error {
 	case !errors.As(err, &apiErr):
 	case apiErr.IsRateLimit():
 		return fmt.Errorf("%s: MAX wants you to wait before the next attempt (%w)", what, err)
+	case apiErr.MayBeOldVersion():
+		return fmt.Errorf("%s: MAX may no longer accept the app version that the bridge presents, please update the bridge (%w)", what, err)
 	case apiErr.IsExpired():
 		return fmt.Errorf("%s: this login attempt is over, please start again (%w)", what, err)
 	}
