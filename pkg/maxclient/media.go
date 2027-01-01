@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -28,16 +29,26 @@ type uploadInfo struct {
 	Token   string `json:"token"`
 }
 
+// ErrMediaTooLarge is returned when media is larger than the caller wants it.
+var ErrMediaTooLarge = errors.New("media is too large")
+
+// do sends a request to a media or upload link. Those carry their access rights in the query, so
+// it's left out of the errors, which end up in logs and rooms.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := c.http.Do(req)
+	return resp, withoutQueries(err)
+}
+
 // Download fetches a media URL (photo base URL, file URL, sticker URL, ...).
 func (c *Client) Download(ctx context.Context, mediaURL string, maxSize int64) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", withoutQueries(err)
 	}
 	req.Header.Set("User-Agent", c.cfg.UserAgent.HeaderUserAgent)
 	req.Header.Set("Origin", c.cfg.Origin)
 	req.Header.Set("Referer", c.cfg.Origin+"/")
-	resp, err := c.http.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, "", err
 	}
@@ -46,7 +57,7 @@ func (c *Client) Download(ctx context.Context, mediaURL string, maxSize int64) (
 		return nil, "", fmt.Errorf("unexpected status %d downloading media", resp.StatusCode)
 	}
 	if maxSize > 0 && resp.ContentLength > maxSize {
-		return nil, "", fmt.Errorf("media is too large (%d > %d bytes)", resp.ContentLength, maxSize)
+		return nil, "", fmt.Errorf("%w (%d > %d bytes)", ErrMediaTooLarge, resp.ContentLength, maxSize)
 	}
 	var reader io.Reader = resp.Body
 	if maxSize > 0 {
@@ -57,7 +68,7 @@ func (c *Client) Download(ctx context.Context, mediaURL string, maxSize int64) (
 		return nil, "", err
 	}
 	if maxSize > 0 && int64(len(data)) > maxSize {
-		return nil, "", fmt.Errorf("media is too large (> %d bytes)", maxSize)
+		return nil, "", fmt.Errorf("%w (> %d bytes)", ErrMediaTooLarge, maxSize)
 	}
 	return data, resp.Header.Get("Content-Type"), nil
 }
@@ -99,11 +110,11 @@ func (c *Client) UploadPhoto(ctx context.Context, data []byte, fileName, mimeTyp
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, info.URL, &body)
 	if err != nil {
-		return "", err
+		return "", withoutQueries(err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("User-Agent", c.cfg.UserAgent.HeaderUserAgent)
-	resp, err := c.http.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return "", fmt.Errorf("photo upload failed: %w", err)
 	}
@@ -136,7 +147,7 @@ func (c *Client) UploadPhoto(ctx context.Context, data []byte, fileName, mimeTyp
 func (c *Client) uploadBinary(ctx context.Context, uploadURL string, data []byte, fileName string, contentRange string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return withoutQueries(err)
 	}
 	req.ContentLength = int64(len(data))
 	req.Header.Set("Content-Disposition", "attachment; filename="+url.PathEscape(fileName))
@@ -144,7 +155,7 @@ func (c *Client) uploadBinary(ctx context.Context, uploadURL string, data []byte
 	req.Header.Set("Content-Length", strconv.Itoa(len(data)))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("User-Agent", c.cfg.UserAgent.HeaderUserAgent)
-	resp, err := c.http.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return err
 	}

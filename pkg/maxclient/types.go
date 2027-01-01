@@ -37,7 +37,8 @@ func (i *Int) UnmarshalJSON(data []byte) error {
 		}
 		v, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
-			return fmt.Errorf("invalid integer string %q: %w", s, err)
+			// The value isn't quoted: it may be a phone number, and errors are logged
+			return fmt.Errorf("invalid integer string (%d characters)", len(s))
 		}
 		*i = Int(v)
 		return nil
@@ -91,13 +92,32 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("max api error %s (opcode %d): %s", e.Code, e.Opcode, msg)
 }
 
-// IsAuthError returns true if the error code looks like an invalid/expired session.
-func (e *Error) IsAuthError() bool {
-	code := strings.ToLower(e.Code)
-	return strings.Contains(code, "token") ||
-		strings.Contains(code, "auth") ||
-		strings.Contains(code, "session") ||
-		strings.Contains(code, "login")
+// IsInvalidToken returns true if MAX said that the session token used to log in is no longer valid
+// (the session expired, or was ended from another device).
+func (e *Error) IsInvalidToken() bool {
+	// FAIL_LOGIN_TOKEN and FAIL_LOGOUT_ALL are the ones PyMax knows. MAX sends them as the error or
+	// as the message.
+	for _, code := range []string{"FAIL_LOGIN_TOKEN", "FAIL_LOGOUT_ALL", "login.token"} {
+		if strings.EqualFold(e.Code, code) || strings.EqualFold(e.Message, code) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAny(text string, parts ...string) bool {
+	return slices.ContainsFunc(parts, func(part string) bool { return strings.Contains(text, part) })
+}
+
+// IsRateLimit returns true if the error code looks like a refusal that ends by itself.
+func (e *Error) IsRateLimit() bool {
+	return containsAny(strings.ToLower(e.Code), "limit", "flood", "many", "frequent", "wait", "temporar", "timeout", "unavailable")
+}
+
+// MayBeInvalidToken returns true if the error code isn't known, but looks as if it could mean that
+// the session token is no longer valid.
+func (e *Error) MayBeInvalidToken() bool {
+	return !e.IsRateLimit() && containsAny(strings.ToLower(e.Code), "token", "auth", "session", "login", "logout")
 }
 
 // UserAgent is the user agent object sent in the session init handshake.

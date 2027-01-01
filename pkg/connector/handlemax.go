@@ -84,10 +84,11 @@ func (mc *MaxClient) handleFrame(ctx context.Context, frame *maxclient.Frame) {
 	case maxclient.OpNotifAttach, maxclient.OpNotifPresence, maxclient.OpNotifConfig:
 		// Upload notifications are handled inside maxclient, presence is not bridged.
 	default:
-		log.Trace().RawJSON("payload", frame.Payload).Msg("Unhandled MAX event")
+		log.Trace().Msg("Unhandled MAX event") // its payload is in the "Received frame" line
 	}
 	if err != nil {
-		log.Warn().Err(err).RawJSON("payload", frame.Payload).Msg("Failed to parse MAX event")
+		// Without the payload: it may contain messages and phone numbers
+		log.Warn().Err(err).Int("payload_size", len(frame.Payload)).Msg("Failed to parse MAX event")
 	}
 }
 
@@ -162,10 +163,13 @@ func (mc *MaxClient) handleMessage(ctx context.Context, msg *maxclient.Message) 
 	default:
 		meta.Type = bridgev2.RemoteEventMessage
 		evt := &simplevent.Message[*maxclient.Message]{
-			EventMeta:          meta,
-			Data:               msg,
-			ID:                 msgID,
-			ConvertMessageFunc: mc.convertMessage,
+			EventMeta: meta,
+			Data:      msg,
+			ID:        msgID,
+			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data *maxclient.Message) (*bridgev2.ConvertedMessage, error) {
+				mc.noteMissed(ctx, portal, chatID)
+				return mc.convertMessage(ctx, portal, intent, data)
+			},
 			HandleExistingFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data *maxclient.Message) (bridgev2.UpsertResult, error) {
 				// The message was already bridged (e.g. the echo of a message sent from Matrix).
 				return bridgev2.UpsertResult{}, nil
@@ -174,6 +178,7 @@ func (mc *MaxClient) handleMessage(ctx context.Context, msg *maxclient.Message) 
 		if senderID == mc.selfID && msg.Cid != 0 {
 			evt.TransactionID = networkid.TransactionID(strconv.FormatInt(int64(msg.Cid), 10))
 		}
+		mc.queueCatchUp(ctx, portalKey, chatID, meta.Timestamp)
 		mc.userLogin.QueueRemoteEvent(evt)
 		mc.ensureSubscribed(ctx, chatID)
 		if hasControlAttach(msg) {

@@ -9,6 +9,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"mime"
@@ -341,11 +342,16 @@ func (mc *MaxClient) convertAttach(
 	mediaPart := func(content *event.MessageEventContent, err error) (*bridgev2.ConvertedMessagePart, string) {
 		if err != nil {
 			log.Err(err).Msg("Failed to bridge MAX media")
+			// The error itself stays in the log: it may name servers and links
+			reason := ""
+			if errors.Is(err, maxclient.ErrMediaTooLarge) {
+				reason = " (it's too large)"
+			}
 			return &bridgev2.ConvertedMessagePart{
 				Type: event.EventMessage,
 				Content: &event.MessageEventContent{
 					MsgType: event.MsgNotice,
-					Body:    fmt.Sprintf("Failed to bridge %s attachment: %v", strings.ToLower(att.Type), err),
+					Body:    fmt.Sprintf("Failed to bridge %s attachment%s, open MAX to view it", strings.ToLower(att.Type), reason),
 				},
 			}, ""
 		}
