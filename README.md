@@ -140,7 +140,7 @@ MAX doesn't tell the bridge when someone votes, and a Matrix client only counts 
 
 ## Setup
 
-Requirements: Go 1.26+ with CGO (for SQLite) or Docker, and a Matrix
+Requirements: Go 1.27+ with CGO (for SQLite) or Docker, and a Matrix
 homeserver where you can register appservices (Synapse, Conduit, …).
 
 ```sh
