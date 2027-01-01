@@ -22,8 +22,9 @@
   *вашей* учётной записи Matrix, и наоборот.
 
 > [!NOTE]
-> **Состояние: работает с настоящим MAX.** CI собирает образ
-> `ghcr.io/<owner>/matrix-max-puppet` для amd64 и arm64.
+> **Состояние: работает с настоящим MAX.** Чтобы попробовать, см. [быстрый старт](#быстрый-старт).
+> К каждой [версии](https://github.com/3apa3a-b-ta3e/matrix-max-puppet/releases) есть образ
+> `ghcr.io/3apa3a-b-ta3e/matrix-max-puppet` для amd64 и arm64.
 >
 > **Проверено на живом MAX:** рукопожатие и сеанс по двоичному протоколу, вход по токену,
 > **вход по телефону и SMS** без приложения с облачным паролем двухфакторной защиты
@@ -139,25 +140,74 @@ MAX не сообщает мосту, когда кто-то голосует, �
 
 ## Установка
 
-Нужны Go 1.27+ с CGO (для SQLite) или Docker, а также сервер Matrix, на котором вы можете
-регистрировать appservice (Synapse, Conduit…).
+Нужен сервер Matrix, на котором вы можете регистрировать appservice (Synapse, Conduit…).
+
+### Быстрый старт
+
+В Docker, от имени root или пользователя, которому разрешён Docker:
+
+1. Скачайте [docker-compose.yml](docker-compose.yml) в отдельный каталог. Если ваш сервер Matrix работает в
+   Docker, измените файл, как сказано в его комментариях, чтобы у них была общая сеть.
+
+   ```bash
+   mkdir -m 700 matrix-max-puppet && cd matrix-max-puppet && curl -O https://raw.githubusercontent.com/3apa3a-b-ta3e/matrix-max-puppet/main/docker-compose.yml
+   ```
+
+2. Запустите мост, чтобы он создал свои настройки, `data/config.yaml`:
+
+   ```bash
+   docker compose run --rm matrix-max-puppet
+   ```
+
+3. Задайте в них эти значения, остальное можно не трогать:
+
+   | Настройка | Значение |
+   |---|---|
+   | `homeserver.address` | адрес, по которому мост видит сервер Matrix: в общей сети Docker — `http://synapse:8008`, иначе публичный, `https://matrix.example.com` |
+   | `homeserver.domain` | имя сервера: `example.com` для `@alice:example.com` |
+   | `appservice.address` | адрес, по которому сервер Matrix видит мост: в общей сети Docker — `http://matrix-max-puppet:29340`, иначе `http://localhost:29340` |
+   | `appservice.hostname` | `0.0.0.0`; со значением по умолчанию мост недоступен снаружи контейнера |
+   | `database.type`, `database.uri` | `sqlite3-fk-wal` и `file:/data/bridge.db?_txlock=immediate` или отдельная база Postgres |
+   | `bridge.permissions` | кому можно пользоваться мостом: ваш домен как `user`, вы сами как `admin` |
+   | `backfill.enabled` | `true`, иначе сообщения теряются всякий раз, когда мост не в сети ([История](#история)) |
+   | `encryption.allow` | `true`, если чат с ботом и комнаты моста должны быть зашифрованы; Element сам шифрует новые чаты |
+
+4. Запустите ту же команду ещё раз, чтобы мост создал `data/registration.yaml`:
+
+   ```bash
+   docker compose run --rm matrix-max-puppet
+   ```
+
+5. Зарегистрируйте его на сервере Matrix. Для Synapse: скопируйте файл туда, где Synapse сможет его прочитать,
+   добавьте путь к нему в `app_service_config_files` в `homeserver.yaml` и перезапустите Synapse. Держите файл в
+   секрете: с его токенами кто угодно может действовать от имени моста.
+6. Запустите мост:
+
+   ```bash
+   docker compose up -d
+   ```
+
+Теперь можно [войти](#вход). Когда мост связался с сервером Matrix, `docker compose ps` показывает `healthy`; если
+нет, смотрите `docker compose logs`. Если `appservice.port` — не 29340, задайте для этой проверки
+`MAX_BRIDGE_PORT`.
+
+Всё остальное (Postgres, шифрование, двойной puppeting, другие серверы) настраивается так же, как у всех мостов
+mautrix: см. <https://docs.mau.fi/bridges/go/setup.html> (на английском).
+
+### Без Docker
+
+Для сборки нужен Go 1.27+ с CGO (для SQLite). Настройки те же, только `appservice.hostname` можно не менять, если
+сервер Matrix работает на той же машине.
 
 ```sh
 ./build.sh                                  # собирает ./matrix-max-puppet
-./matrix-max-puppet -e -c config.yaml             # создаёт пример настроек
-$EDITOR config.yaml                         # homeserver, database, permissions и раздел network
+./matrix-max-puppet -e -c config.yaml       # создаёт настройки: измените их, как описано выше
 ./matrix-max-puppet -g -c config.yaml -r registration.yaml
 # зарегистрируйте registration.yaml на своём сервере Matrix, затем:
 ./matrix-max-puppet -c config.yaml
 ```
 
-В Docker запустите `docker compose up` трижды: первый запуск создаёт `data/config.yaml`,
-второй — `data/registration.yaml`, третий запускает мост. В образе есть проверка состояния,
-которая спрашивает у самого моста, готов ли он; если `appservice.port` — не 29340, задайте
-`MAX_BRIDGE_PORT`.
-
-Общая настройка (регистрация на сервере, права, шифрование) такая же, как у всех мостов
-mautrix: см. <https://docs.mau.fi/bridges/go/setup.html> (на английском).
+### Ключ шифрования
 
 **Никогда не меняйте `encryption.pickle_key`** после того, как мост поработал с включённым шифрованием, и
 храните его копию вместе с резервными копиями. Этим ключом зашифрованы в базе собственные ключи
@@ -191,7 +241,11 @@ mautrix: см. <https://docs.mau.fi/bridges/go/setup.html> (на английс�
 старые версии не находят сохранённые так сообщения. Первый запуск новой версии длится примерно
 на минуту дольше на каждый миллион сообщений.
 
-Остальные изменения перечислены в [CHANGELOG.md](CHANGELOG.md) (на английском).
+Остальные изменения перечислены в [CHANGELOG.md](CHANGELOG.md) (на английском). Если мост нужен надолго,
+указывайте версию (`:v0.1.0`), а не `latest`, и читайте, что нового, прежде чем перейти на следующую.
+
+Резервная копия базы так же секретна, как сама база: в обеих лежат токены сеансов ваших учётных записей MAX.
+Что ещё нужно хранить в секрете и как сообщить об уязвимости, сказано в [SECURITY.md](SECURITY.md#безопасность).
 
 ### Двойной puppeting
 
@@ -379,6 +433,16 @@ bridgev2 между имитациями MAX и Matrix и проверяет д�
 go test ./pkg/maxclient -fuzz FuzzDecodeFrame -fuzztime 1m
 go test ./pkg/maxclient -fuzz FuzzMsgpackRoundTrip -fuzztime 1m
 ```
+
+## Выпуск версий
+
+Чтобы выпустить версию, увеличьте `Version` в `cmd/matrix-max-puppet/main.go`, добавьте для неё раздел в
+`CHANGELOG.md` (CI это проверяет) и влейте изменения в `main`. После этого `.github/workflows/build.yml`
+публикует образ с тегами `v<версия>` и `latest` и создаёт релиз на GitHub с текстом этого раздела. Остальные
+изменения дают только образ `sha-<коммит>`, и в их версии указан коммит (`v0.1.0+dev.…`).
+
+GitHub Actions указаны в настройках CI по коммиту, потому что тег можно перенести на другой код. Коммит и номер
+версии рядом с ним обновляет Dependabot.
 
 ## Благодарности
 

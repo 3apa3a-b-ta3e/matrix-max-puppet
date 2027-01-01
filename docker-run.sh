@@ -17,7 +17,10 @@ if [ ! -f /data/config.yaml ]; then
 fi
 
 if [ ! -f /data/registration.yaml ]; then
-	$BINARY_NAME -g -c /data/config.yaml -r /data/registration.yaml
+	if ! $BINARY_NAME -g -c /data/config.yaml -r /data/registration.yaml; then
+		echo "No registration file yet: first fill in homeserver and appservice in /data/config.yaml."
+		exit 1
+	fi
 	echo "Didn't find a registration file."
 	echo "Generated one for you."
 	echo "See https://docs.mau.fi/bridges/general/registering-appservices.html on how to use it."

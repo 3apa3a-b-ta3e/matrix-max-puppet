@@ -26,7 +26,7 @@ func main() {
 		Name:        "matrix-max-puppet",
 		URL:         "https://github.com/3apa3a-b-ta3e/matrix-max-puppet",
 		Description: "A Matrix-MAX puppeting bridge.",
-		Version:     "0.1.0",
+		Version:     "0.1.0", // to release: raise it, and add a section to CHANGELOG.md
 		Connector:   &connector.MaxConnector{},
 	}
 	m.InitVersion(Tag, Commit, BuildTime)

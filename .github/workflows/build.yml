@@ -1,17 +1,17 @@
 name: Test and build image
 
 # Tests the code, then builds ghcr.io/<owner>/matrix-max-puppet for amd64 and arm64.
-# On main the image is pushed with the tags latest and sha-<short commit>; deployments should pin
-# the sha tag plus its digest. On pull requests the image is only built, not pushed.
-# Changes to documentation alone (Markdown files, docs/, LICENSE) don't run it: they change
-# nothing in the image. Tag pushes always build (GitHub doesn't apply path filters to tags), and
-# workflow_dispatch builds on demand.
+#   pull request: built, not pushed
+#   push to main: pushed as sha-<short commit>. The first time with a new version in
+#                 cmd/matrix-max-puppet/main.go, it's the release: the image is also v<version> and
+#                 latest, and the GitHub release v<version> is made, with the version's section of
+#                 CHANGELOG.md.
+# Changes to documentation alone (Markdown files, docs/, LICENSE) don't run it: they change nothing
+# in the image.
 on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -36,8 +36,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -58,30 +58,58 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Version, and whether this is its release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ON_MAIN: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          v=$(sed -nE 's/^\s+Version: +"([0-9]+\.[0-9]+\.[0-9]+)",.*/\1/p' cmd/matrix-max-puppet/main.go)
+          [ -n "$v" ] || { echo "::error::no Version: \"x.y.z\" in cmd/matrix-max-puppet/main.go"; exit 1; }
+          ./.github/release-notes.sh "$v" > /dev/null || { echo "::error::CHANGELOG.md has no section for $v"; exit 1; }
+          release=false
+          if [ "$ON_MAIN" = true ]; then
+            if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$v" --jq .html_url 2>&1); then
+              echo "::notice::v$v is out already: $out"
+            elif grep -q 'HTTP 404' <<<"$out"; then
+              release=true
+            else
+              echo "::error::$out"; exit 1
+            fi
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository_owner }}/matrix-max-puppet
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=sha-,enable={{is_default_branch}}
-            type=semver,pattern=v{{version}}
+            type=raw,value=v${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.release }}
+            type=raw,value=latest,enable=${{ steps.version.outputs.release }}
+            type=sha,prefix=sha-,enable=${{ github.ref == 'refs/heads/main' }}
             type=ref,event=pr
 
       # Only for the final stage's few commands: the compiler isn't emulated (Dockerfile)
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Login to GitHub Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -89,11 +117,12 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          build-args: ${{ steps.version.outputs.release == 'true' && format('TAG=v{0}', steps.version.outputs.version) || '' }}
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -110,3 +139,28 @@ jobs:
             echo "digest: ${{ steps.build.outputs.digest }}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Separate, so that what builds the image can't write to the repository
+  release:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.build.outputs.version }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            ./.github/release-notes.sh "$V"
+            echo
+            echo "Image (amd64, arm64): \`ghcr.io/$GITHUB_REPOSITORY_OWNER/matrix-max-puppet:v$V@$DIGEST\`"
+          } > notes.md
+          gh release create "v$V" --target "$GITHUB_SHA" --title "$V" --notes-file notes.md

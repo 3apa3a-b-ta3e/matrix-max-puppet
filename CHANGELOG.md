@@ -1,9 +1,13 @@
 # Changelog
 
-Images are tagged with the commit they were built from (`sha-…`); there are no numbered releases yet.
-The newest changes are at the top.
+The newest version is at the top. Each version is a
+[release](https://github.com/3apa3a-b-ta3e/matrix-max-puppet/releases) and an image,
+`ghcr.io/3apa3a-b-ta3e/matrix-max-puppet:v<version>`. Commits between releases have an image too, `sha-…`, for
+trying them. What they bring is under "Unreleased" here.
 
-## January 2027
+## 0.1.0 (January 2027)
+
+The first numbered release. What follows is new compared with the images from before January 2027.
 
 **Before you update:** message IDs in the database get the chat's ID in front at the first start
 ([#30](https://github.com/3apa3a-b-ta3e/matrix-max-puppet/pull/30)). Versions from before that can't use
