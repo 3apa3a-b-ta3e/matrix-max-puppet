@@ -473,6 +473,23 @@ func (c *Client) GetMessages(ctx context.Context, chatID int64, messageIDs ...in
 	return resp.Messages, nil
 }
 
+// SendVote answers a poll. Without answers, the vote is taken back.
+func (c *Client) SendVote(ctx context.Context, chatID, messageID, pollID int64, answerIDs []int64) (*PollState, error) {
+	if answerIDs == nil {
+		answerIDs = []int64{}
+	}
+	var resp struct {
+		State *PollState `json:"state"`
+	}
+	err := c.RequestInto(ctx, OpSendVote, map[string]any{
+		"chatId":     chatID,
+		"messageId":  messageID,
+		"pollId":     pollID,
+		"answersIds": answerIDs,
+	}, &resp)
+	return resp.State, err
+}
+
 // GetFileURL returns the download URL of a file attachment.
 func (c *Client) GetFileURL(ctx context.Context, chatID, messageID, fileID int64) (string, error) {
 	var resp struct {

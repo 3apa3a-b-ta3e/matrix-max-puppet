@@ -96,10 +96,6 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		return nil, explainLength(err, params.Text)
 	}
 	mc.noteMissed(ctx, msg.Portal, chatID)
-	timestamp := time.UnixMilli(int64(sent.Time))
-	if sent.Time == 0 {
-		timestamp = time.Now()
-	}
 	meta := &MessageMetadata{}
 	if content.MsgType.IsMedia() && len(sent.Attaches) == 1 {
 		// For edits made in MAX later
@@ -107,15 +103,7 @@ func (mc *MaxClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		meta.Media = withoutCaption(content)
 		meta.Caption = params.Text != ""
 	}
-	return &bridgev2.MatrixMessageResponse{
-		DB: &database.Message{
-			Metadata:  meta,
-			ID:        makeMessageID(chatID, int64(sent.ID)),
-			SenderID:  makeUserID(mc.selfID),
-			Timestamp: timestamp,
-		},
-		RemovePending: txnID,
-	}, nil
+	return mc.sentResponse(chatID, sent, txnID, meta), nil
 }
 
 // maxUsers returns a function that returns the MAX ID of a Matrix user in a room, 0 if they have none:
