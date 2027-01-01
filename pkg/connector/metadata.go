@@ -48,6 +48,8 @@ type MessageMetadata struct {
 	Media *event.MessageEventContent `json:"media,omitempty"`
 	// Caption is true if the text of the message is in the caption of this part.
 	Caption bool `json:"caption,omitempty"`
+	// Poll is set if the part is a poll that can be voted in from Matrix.
+	Poll *PollMetadata `json:"poll,omitempty"`
 }
 
 func messageMeta(msg *database.Message) *MessageMetadata {

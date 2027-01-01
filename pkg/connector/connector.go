@@ -16,6 +16,7 @@ import (
 	"context"
 
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/commands"
 )
 
 type MaxConnector struct {
@@ -35,6 +36,9 @@ var (
 
 func (mc *MaxConnector) Init(bridge *bridgev2.Bridge) {
 	mc.Bridge = bridge
+	if processor, ok := bridge.Commands.(*commands.Processor); ok {
+		processor.AddHandlers(pollResultsCommand)
+	}
 }
 
 func (mc *MaxConnector) Start(ctx context.Context) error {

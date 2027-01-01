@@ -49,7 +49,7 @@ var formattingCaps = event.FormattingFeatureMap{
 func (mc *MaxClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	maxSize := mc.main.mediaSizeLimit()
 	// The ID has to change with whatever is changed here
-	capsID := "ru.max.capabilities.2027_01_01"
+	capsID := "ru.max.capabilities.2027_01_01.2"
 	var state event.StateFeatureMap
 	var members event.MemberFeatureMap
 	if isDialog(portal) {
@@ -128,6 +128,7 @@ func (mc *MaxClient) GetCapabilities(ctx context.Context, portal *bridgev2.Porta
 		},
 		MaxTextLength:       maxTextLength,
 		LocationMessage:     event.CapLevelPartialSupport,
+		Poll:                event.CapLevelPartialSupport, // without hidden results
 		Reply:               event.CapLevelFullySupported,
 		Edit:                event.CapLevelFullySupported,
 		Delete:              event.CapLevelFullySupported,

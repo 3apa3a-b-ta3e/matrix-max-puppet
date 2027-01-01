@@ -464,6 +464,67 @@ type Attach struct {
 	// Location
 	Latitude  float64 `json:"latitude,omitempty"`
 	Longitude float64 `json:"longitude,omitempty"`
+
+	// Poll is only set for polls that could be read.
+	Poll *Poll `json:"-"`
+}
+
+// UnmarshalJSON reads the fields of a poll by themselves: others may have the same names, and a poll that
+// looks different than expected shouldn't take the whole message with it.
+func (a *Attach) UnmarshalJSON(data []byte) error {
+	type plain Attach
+	if err := json.Unmarshal(data, (*plain)(a)); err != nil {
+		return err
+	}
+	if a.Type == AttachPoll {
+		var poll Poll
+		if err := json.Unmarshal(data, &poll); err == nil && len(poll.Answers) > 0 {
+			a.Poll = &poll
+		}
+	}
+	return nil
+}
+
+// The settings of a poll, which are added up.
+const (
+	PollAnonymous   = 1
+	PollMultiselect = 2
+	PollRevote      = 4 // answers can be changed
+	PollClosed      = 8
+	PollQuiz        = 16
+)
+
+type Poll struct {
+	ID       Int          `json:"pollId"`
+	Title    string       `json:"title"`
+	Answers  []PollAnswer `json:"answers"`
+	Settings Int          `json:"settings"`
+	State    *PollState   `json:"state"`
+}
+
+type PollAnswer struct {
+	ID   Int    `json:"answerId"`
+	Text string `json:"text"`
+}
+
+// PollState is how a poll stands. Results is empty if the user may not see them (yet).
+type PollState struct {
+	Total   Int          `json:"total"`
+	Results []PollResult `json:"result"`
+}
+
+type PollResult struct {
+	AnswerID Int `json:"answerId"`
+	Votes    Int `json:"voteCount"`
+}
+
+// NewPoll returns the attachment for a new poll.
+func NewPoll(title string, answers []string, settings int) SendAttach {
+	options := make([]map[string]any, len(answers))
+	for i, text := range answers {
+		options[i] = map[string]any{"text": text}
+	}
+	return SendAttach{"_type": AttachPoll, "title": title, "answers": options, "settings": settings}
 }
 
 // messageEnvelope is the common wrapper used for message notifications and responses.

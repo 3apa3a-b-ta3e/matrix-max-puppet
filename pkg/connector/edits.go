@@ -92,6 +92,11 @@ func attachKey(att *maxclient.Attach) string {
 		id, link = att.AudioID, att.URL
 	case maxclient.AttachSticker:
 		id, link = att.StickerID, att.URL
+	case maxclient.AttachPoll:
+		if att.Poll == nil {
+			return ""
+		}
+		return pollKey(att.Poll)
 	default:
 		return ""
 	}
@@ -128,6 +133,9 @@ func noteMedia(part *bridgev2.ConvertedMessagePart, att *maxclient.Attach) {
 		return
 	}
 	meta := &MessageMetadata{Attach: key}
+	if old, ok := part.DBMetadata.(*MessageMetadata); ok {
+		meta.Poll = old.Poll
+	}
 	if part.Content.URL != "" || part.Content.File != nil {
 		meta.Media = withoutCaption(part.Content)
 	}
@@ -186,7 +194,8 @@ func (mc *MaxClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, i
 }
 
 // matchEdit finds out which parts of a message in the room an edit changes, adds or removes. Media
-// that couldn't be fetched stays as it is. It returns nil if nothing can be changed because of that.
+// that couldn't be fetched stays as it is, and so do polls. It returns nil if nothing can be changed because
+// of media that is missing.
 func matchEdit(existing []*database.Message, parts []*bridgev2.ConvertedMessagePart, known map[string]*MessageMetadata) *bridgev2.ConvertedEdit {
 	newMeta := func(part *bridgev2.ConvertedMessagePart) *MessageMetadata {
 		if meta, ok := part.DBMetadata.(*MessageMetadata); ok {
@@ -195,7 +204,7 @@ func matchEdit(existing []*database.Message, parts []*bridgev2.ConvertedMessageP
 		return &MessageMetadata{}
 	}
 	failed := func(part *bridgev2.ConvertedMessagePart) bool {
-		return newMeta(part).Attach != "" && newMeta(part).Media == nil
+		return newMeta(part).Attach != "" && newMeta(part).Media == nil && newMeta(part).Poll == nil
 	}
 	hasMedia := false
 	for _, part := range parts {
@@ -268,6 +277,8 @@ func matchEdit(existing []*database.Message, parts []*bridgev2.ConvertedMessageP
 			edit.AddedParts.Parts = append(edit.AddedParts.Parts, part)
 		case failed(part):
 			// What is in the room is better
+		case meta.Poll != nil:
+			// The question and answers of a poll don't change
 		case known[meta.Attach] != nil && known[meta.Attach].Media == meta.Media && !meta.Caption && !messageMeta(old[i]).Caption:
 			// The same media, without a caption before and now
 		default:
@@ -282,7 +293,8 @@ func matchEdit(existing []*database.Message, parts []*bridgev2.ConvertedMessageP
 	}
 	if !legacy {
 		for _, msg := range existing {
-			if !used[msg] {
+			// A poll that is closed now is a text. The poll stays too: others have voted there.
+			if !used[msg] && messageMeta(msg).Poll == nil {
 				edit.DeletedParts = append(edit.DeletedParts, msg)
 			}
 		}

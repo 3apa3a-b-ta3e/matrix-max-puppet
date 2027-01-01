@@ -540,6 +540,13 @@ func (mc *MaxClient) convertAttach(
 			Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: desc},
 		}, ""
 
+	case maxclient.AttachPoll:
+		if att.Poll == nil {
+			log.Warn().Msg("Poll that the bridge can't read")
+			return nil, strings.TrimSpace("📊 "+att.Title) + "\n(a poll, open MAX to see it)"
+		}
+		return convertPoll(att.Poll)
+
 	case maxclient.AttachKeyboard:
 		// Bot keyboards can't be represented in Matrix.
 		return nil, ""
