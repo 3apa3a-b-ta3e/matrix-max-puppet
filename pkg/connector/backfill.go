@@ -10,6 +10,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -111,6 +112,12 @@ func (mc *MaxClient) fetchMessages(ctx context.Context, params bridgev2.FetchMes
 		msgs = filtered
 	}
 
+	var chat *maxclient.Chat
+	if slices.ContainsFunc(msgs, func(msg *maxclient.Message) bool { return msg.Sender == 0 }) {
+		if chat, err = mc.getChat(ctx, chatID); err != nil {
+			return nil, err
+		}
+	}
 	resp := &bridgev2.FetchMessagesResponse{
 		Forward: params.Forward,
 		HasMore: skipped || !params.Forward && len(msgs) > 0 && len(msgs) >= count-1,
@@ -125,7 +132,7 @@ func (mc *MaxClient) fetchMessages(ctx context.Context, params bridgev2.FetchMes
 		if msg.ChatID == 0 {
 			msg.ChatID = maxclient.Int(chatID)
 		}
-		sender := mc.makeSender(int64(msg.Sender))
+		sender := mc.messageSender(msg, chat)
 		intent, ok := params.Portal.GetIntentFor(ctx, sender, mc.userLogin, bridgev2.RemoteEventBackfill)
 		if !ok {
 			continue
@@ -138,7 +145,7 @@ func (mc *MaxClient) fetchMessages(ctx context.Context, params bridgev2.FetchMes
 		bm := &bridgev2.BackfillMessage{
 			ConvertedMessage: converted,
 			Sender:           sender,
-			ID:               makeMessageID(int64(msg.ID)),
+			ID:               makeMessageID(chatID, int64(msg.ID)),
 			Timestamp:        time.UnixMilli(int64(msg.Time)),
 		}
 		if msg.ReactionInfo != nil && msg.ReactionInfo.YourReaction != "" {

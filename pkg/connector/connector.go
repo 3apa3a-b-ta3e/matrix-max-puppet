@@ -35,7 +35,7 @@ func (mc *MaxConnector) Init(bridge *bridgev2.Bridge) {
 }
 
 func (mc *MaxConnector) Start(ctx context.Context) error {
-	return nil
+	return addChatsToMessageIDs(ctx, mc.Bridge.DB)
 }
 
 func (mc *MaxConnector) SetMaxFileSize(maxSize int64) {

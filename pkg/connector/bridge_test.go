@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -53,6 +54,7 @@ type maxMessage struct {
 	Status string `json:"status,omitempty"`
 
 	Attaches []map[string]any `json:"attaches,omitempty"`
+	Elements []map[string]any `json:"elements,omitempty"`
 }
 
 type fakeMAX struct {
@@ -70,6 +72,11 @@ type fakeMAX struct {
 	age       time.Duration                     // how old added messages are
 	held      map[int64]chan struct{}           // chats whose info comes only once this is closed
 	got       map[maxclient.Opcode][]gotRequest // all requests
+	info      map[int64]map[string]any          // what differs in a chat from a dialog with the other user
+	// answers are used in turn for an opcode, the last one again and again: a map, or an error code
+	answers map[maxclient.Opcode][]any
+	// before is called before a request with this opcode is answered
+	before map[maxclient.Opcode]func(req gotRequest)
 }
 
 type gotRequest map[string]any
@@ -86,6 +93,7 @@ func (f *fakeMAX) chat(chatID int64) map[string]any {
 		last := msgs[len(msgs)-1]
 		chat["lastMessage"], chat["lastEventTime"] = last, last.Time
 	}
+	maps.Copy(chat, f.info[chatID])
 	return chat
 }
 
@@ -95,6 +103,15 @@ func (f *fakeMAX) answer(req *maxclient.Frame) (payload any, isErr bool) {
 	var got gotRequest
 	_ = json.Unmarshal(req.Payload, &got)
 	f.got[req.Opcode] = append(f.got[req.Opcode], got)
+	if answers := f.answers[req.Opcode]; len(answers) > 0 {
+		if len(answers) > 1 {
+			f.answers[req.Opcode] = answers[1:]
+		}
+		if code, ok := answers[0].(string); ok {
+			return map[string]any{"error": code, "message": "no", "localizedMessage": "нет"}, true
+		}
+		return answers[0], false
+	}
 	switch req.Opcode {
 	case maxclient.OpLogin:
 		f.logins++
@@ -208,6 +225,14 @@ func (f *fakeMAX) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		answer := func() {
+			f.mu.Lock()
+			before := f.before[req.Opcode]
+			f.mu.Unlock()
+			if before != nil {
+				var got gotRequest
+				_ = json.Unmarshal(req.Payload, &got)
+				before(got)
+			}
 			payload, isErr := f.answer(req)
 			cmd := maxclient.CmdResponse
 			if isErr {
@@ -284,8 +309,11 @@ type fakeMatrix struct {
 	mu    sync.Mutex
 	rooms int
 
+	puppets bool // double puppeting is on
 	uploads int
 	sent    map[id.RoomID][]string
+	events  []sentEvent // the same with more details
+	created []*mautrix.ReqCreateRoom
 	states  []status.BridgeState
 }
 
@@ -296,16 +324,22 @@ func (m *fakeMatrix) Stop()                       {}
 func (m *fakeMatrix) GetCapabilities() *bridgev2.MatrixCapabilities {
 	return &bridgev2.MatrixCapabilities{}
 }
-func (m *fakeMatrix) ServerName() string                                { return "k" }
-func (m *fakeMatrix) BotIntent() bridgev2.MatrixAPI                     { return &fakeIntent{m: m, mxid: "@maxbot:k"} }
-func (m *fakeMatrix) ParseGhostMXID(id.UserID) (networkid.UserID, bool) { return "", false }
+func (m *fakeMatrix) ServerName() string            { return "k" }
+func (m *fakeMatrix) BotIntent() bridgev2.MatrixAPI { return &fakeIntent{m: m, mxid: "@maxbot:k"} }
+func (m *fakeMatrix) ParseGhostMXID(userID id.UserID) (networkid.UserID, bool) {
+	ghostID, isGhost := strings.CutPrefix(strings.TrimSuffix(string(userID), ":k"), "@max_")
+	return networkid.UserID(ghostID), isGhost
+}
 func (m *fakeMatrix) FormatGhostMXID(userID networkid.UserID) id.UserID {
 	return id.UserID("@max_" + string(userID) + ":k")
 }
 func (m *fakeMatrix) GhostIntent(userID networkid.UserID) bridgev2.MatrixAPI {
 	return &fakeIntent{m: m, mxid: m.FormatGhostMXID(userID)}
 }
-func (m *fakeMatrix) NewUserIntent(context.Context, id.UserID, string) (bridgev2.MatrixAPI, string, error) {
+func (m *fakeMatrix) NewUserIntent(_ context.Context, userID id.UserID, _ string) (bridgev2.MatrixAPI, string, error) {
+	if m.puppets {
+		return &fakeIntent{m: m, mxid: userID}, "", nil
+	}
 	return nil, "", nil
 }
 func (m *fakeMatrix) SendBridgeStatus(_ context.Context, state *status.BridgeState) error {
@@ -326,6 +360,12 @@ func (m *fakeMatrix) GetMemberInfo(context.Context, id.RoomID, id.UserID) (*even
 	return &event.MemberEventContent{Membership: event.MembershipJoin}, nil
 }
 func (m *fakeMatrix) GenerateDeterministicRoomID(networkid.PortalKey) id.RoomID { return "" }
+
+type sentEvent struct {
+	sender  id.UserID
+	room    id.RoomID
+	content *event.Content
+}
 
 type fakeIntent struct {
 	bridgev2.MatrixAPI
@@ -362,6 +402,7 @@ func (i *fakeIntent) SendMessage(_ context.Context, roomID id.RoomID, evtType ev
 		body = "bot: " + body
 	}
 	i.m.sent[roomID] = append(i.m.sent[roomID], body)
+	i.m.events = append(i.m.events, sentEvent{i.mxid, roomID, content})
 	return &mautrix.RespSendEvent{EventID: id.EventID(fmt.Sprintf("$%s-%d", roomID, len(i.m.sent[roomID])))}, nil
 }
 func (i *fakeIntent) SendState(context.Context, id.RoomID, event.Type, string, *event.Content, time.Time) (*mautrix.RespSendEvent, error) {
@@ -371,6 +412,7 @@ func (i *fakeIntent) CreateRoom(_ context.Context, req *mautrix.ReqCreateRoom) (
 	i.m.mu.Lock()
 	defer i.m.mu.Unlock()
 	i.m.rooms++
+	i.m.created = append(i.m.created, req)
 	return id.RoomID(fmt.Sprintf("!%d:k", i.m.rooms)), nil
 }
 func (i *fakeIntent) SetDisplayName(context.Context, string) error              { return nil }
@@ -397,7 +439,9 @@ func newTestBridge(t *testing.T, listed ...int64) *testBridge {
 	historyRetryDelay = 10 * time.Millisecond
 	tb := &testBridge{t: t,
 		max: &fakeMAX{t: t, history: map[int64][]maxMessage{}, listed: listed, pageSize: 100, age: time.Hour,
-			held: map[int64]chan struct{}{}, got: map[maxclient.Opcode][]gotRequest{}},
+			held: map[int64]chan struct{}{}, got: map[maxclient.Opcode][]gotRequest{},
+			info: map[int64]map[string]any{}, answers: map[maxclient.Opcode][]any{},
+			before: map[maxclient.Opcode]func(gotRequest){}},
 		matrix: &fakeMatrix{sent: map[id.RoomID][]string{}},
 	}
 	srv := httptest.NewServer(tb.max)

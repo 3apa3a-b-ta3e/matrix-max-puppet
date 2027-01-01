@@ -15,12 +15,14 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"matrix-max-puppet/pkg/maxclient"
 )
 
-// matrixToMax converts a Matrix message body to MAX text with formatting elements.
-func matrixToMax(content *event.MessageEventContent) (string, []maxclient.Element) {
+// matrixToMax converts a Matrix message body to MAX text with formatting elements. maxUser returns the
+// MAX ID of a mentioned Matrix user, 0 if they have none in the chat.
+func matrixToMax(content *event.MessageEventContent, maxUser func(userID id.UserID) int64) (string, []maxclient.Element) {
 	if content.Format != event.FormatHTML || content.FormattedBody == "" {
 		return content.Body, nil
 	}
@@ -32,7 +34,7 @@ func matrixToMax(content *event.MessageEventContent) (string, []maxclient.Elemen
 	if err != nil {
 		return content.Body, nil
 	}
-	b := &maxFormatBuilder{}
+	b := &maxFormatBuilder{maxUser: maxUser}
 	for _, node := range nodes {
 		b.walk(node, false)
 	}
@@ -43,6 +45,7 @@ type maxFormatBuilder struct {
 	text     strings.Builder
 	length   int // in UTF-16 code units
 	elements []maxclient.Element
+	maxUser  func(userID id.UserID) int64
 }
 
 func (b *maxFormatBuilder) write(s string) {
@@ -68,13 +71,18 @@ func (b *maxFormatBuilder) ensureNewline() {
 }
 
 func (b *maxFormatBuilder) wrap(elementType, url string, fn func()) {
-	start := b.length
+	el := maxclient.Element{Type: elementType}
+	if url != "" {
+		el.Attributes = &maxclient.ElementAttributes{URL: url}
+	}
+	b.wrapElement(el, fn)
+}
+
+// wrapElement adds an element for the text that fn writes.
+func (b *maxFormatBuilder) wrapElement(el maxclient.Element, fn func()) {
+	el.From = b.length
 	fn()
-	if b.length > start {
-		el := maxclient.Element{Type: elementType, From: start, Length: b.length - start}
-		if url != "" {
-			el.Attributes = &maxclient.ElementAttributes{URL: url}
-		}
+	if el.Length = b.length - el.From; el.Length > 0 {
 		b.elements = append(b.elements, el)
 	}
 }
@@ -140,8 +148,16 @@ func (b *maxFormatBuilder) walk(node *html.Node, pre bool) {
 		b.ensureNewline()
 	case atom.A:
 		href := attr(node, "href")
-		if strings.HasPrefix(href, "https://matrix.to/#/") || href == "" {
-			// Mentions and Matrix links are sent as plain text.
+		if strings.HasPrefix(href, "https://matrix.to/#/") || strings.HasPrefix(href, "matrix:") || href == "" {
+			link, _ := id.ParseMatrixURIOrMatrixToURL(href)
+			if userID := link.UserID(); userID != "" && b.maxUser != nil {
+				if mentioned := b.maxUser(userID); mentioned != 0 {
+					b.wrapElement(maxclient.Element{Type: maxclient.ElementUserMention, EntityID: maxclient.Int(mentioned)},
+						func() { b.walkChildren(node, pre) })
+					return
+				}
+			}
+			// Other Matrix links mean nothing in MAX
 			b.walkChildren(node, pre)
 		} else {
 			b.wrap(maxclient.ElementLink, href, func() { b.walkChildren(node, pre) })

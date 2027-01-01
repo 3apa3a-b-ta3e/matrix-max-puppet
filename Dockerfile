@@ -3,7 +3,7 @@
 # target (tonistiigi/xx): emulating it took over 20 minutes for arm64.
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.9.0 AS xx
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine3.24 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24 AS builder
 
 COPY --from=xx / /
 RUN apk add --no-cache git ca-certificates clang lld

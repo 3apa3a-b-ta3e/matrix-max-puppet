@@ -39,6 +39,8 @@ own user account**, the same way the web client at web.max.ru does. That means:
 > apps do for the open chat), so the bridge subscribes to every bridged chat,
 > fetches who reacted (opcode 181) and also uses the chat's `lastReaction` field
 > as a fallback signal. Debug logs (`source=...`) show which path fired.
+> **Mentions sent from Matrix** aren't verified either: if MAX refuses a message
+> with mentions, the bridge sends it again without them.
 
 > [!WARNING]
 > MAX's protocol is **unofficial and undocumented**. Using it is probably
@@ -64,6 +66,7 @@ own user account**, the same way the web client at web.max.ru does. That means:
 | Reactions | ✗ | ✓ both ways (MAX → Matrix not yet verified live) |
 | Read receipts and typing | ✗ | ✓ both ways |
 | Formatting | Plain text | Bold, italic, underline, strike, code, links, quotes |
+| Mentions | ✗ | ✓ both ways (Matrix → MAX not yet verified live) |
 | Media | Photos, files, video, audio, stickers | Same, plus captions and voice messages |
 | History | ✗ | ✓ (the latest messages when a room is created) |
 | Messages during downtime | Lost in the Matrix → MAX direction | Caught up on (with `backfill.enabled`) |
@@ -73,9 +76,11 @@ own user account**, the same way the web client at web.max.ru does. That means:
 
 **MAX → Matrix**
 - [x] Text with formatting (UTF-16 offsets handled correctly for Cyrillic and emoji)
+- [x] Mentions, which notify you in Matrix
 - [x] Photos, videos, files, voice messages, stickers, locations, contacts
 - [x] Replies and forwards (forward shown with a "Forwarded from" header)
 - [x] Edits and deletions
+- [x] Channel posts, which come from the channel itself if MAX doesn't say who wrote them
 - [x] Reactions, your own (from other devices) and other users' (chats are subscribed to so MAX pushes them)
 - [x] Typing notifications and read receipts
 - [x] Service messages (member added/removed, title changed, …) as notices, followed by a member list resync
@@ -85,6 +90,7 @@ own user account**, the same way the web client at web.max.ru does. That means:
 
 **Matrix → MAX**
 - [x] Text, notices, emotes with formatting
+- [x] Mentions of MAX users and of other users of the bridge
 - [x] Images, videos, files, audio (sent as files), GIFs (sent as files to keep animation)
 - [x] Captions
 - [x] Replies, edits, redactions
@@ -97,8 +103,9 @@ own user account**, the same way the web client at web.max.ru does. That means:
 
 **Known limitations / TODO**
 - Reaction pushes only carry counters; who reacted comes from a separate
-  request. When MAX doesn't return that list, reactions in DMs are attributed
-  from the counters, while in groups only your own reaction is synced.
+  request. When MAX doesn't return that list, the bridge asks for your own
+  reaction: in DMs the others are then the other user's, while in groups only
+  your own reaction is synced.
 - Sending voice messages and stickers from Matrix (they're sent as files).
 - Polls, calls, stories and bot keyboards are shown as notices or skipped.
 - Creating MAX group chats from Matrix.
@@ -136,8 +143,22 @@ Three login flows are available:
 | `login qr` | Scan the QR code with the MAX app on your phone (needs the app). |
 | `login token` | Paste an existing web session token (advanced). |
 
+If the SMS code or the password is wrong, the bridge asks for it again, and shows the
+password's hint. A login that isn't finished ends after 30 minutes, one with QR codes
+after 10.
+
+Logging in again to the same account replaces the earlier session, and the bridge logs
+that one out in MAX. Otherwise it would stay in the account's list of devices.
+
 After logging in, the bridge creates portal rooms for your most recent chats
 (`network.chat_sync_limit`, default 100).
+
+### Updating
+
+Update by replacing the binary or the image: the database is migrated at the start. Make a
+backup of it first, because **there is no way back to a version from before January 2027**:
+message IDs then got the chat's ID in front (MAX's IDs are only unique within a chat), and
+older versions don't find messages stored in this way.
 
 ### Double puppeting
 
@@ -283,8 +304,17 @@ The tests cover formatting conversion in both directions, protocol type
 decoding, and the WebSocket client (request/response matching, errors,
 concurrency, upload notifications) against an in-process fake server.
 `bridge_test.go` runs the connector in a real bridgev2 bridge between a fake MAX
-and a fake Matrix, for catching up after downtime, reconnecting and refused logins. The proxy
-tests connect the mobile transport through fake proxies.
+and a fake Matrix, for catching up after downtime, reconnecting, refused logins, the login
+steps, channels, reactions and mentions. The proxy tests connect the mobile transport through
+fake proxies.
+
+What comes from MAX is decoded with limits on size and depth. Fuzz tests look for data that gets
+around them:
+
+```sh
+go test ./pkg/maxclient -fuzz FuzzDecodeFrame -fuzztime 1m
+go test ./pkg/maxclient -fuzz FuzzMsgpackRoundTrip -fuzztime 1m
+```
 
 ## Acknowledgements
 
