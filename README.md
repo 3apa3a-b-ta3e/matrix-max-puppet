@@ -1,5 +1,7 @@
 # matrix-max-puppet
 
+**English** | [Русский](README.ru.md)
+
 A Matrix ↔ [MAX](https://max.ru) **puppeting** bridge, built on the
 [mautrix-go bridgev2](https://github.com/mautrix/go) framework (the same
 framework as [mautrix-telegram](https://github.com/mautrix/telegram)).
@@ -228,12 +230,30 @@ The bridge has two transports. QR and token logins use the web WebSocket
 a TLS stream to `api2.oneme.ru:443` (anchored to the bundled Russian Trusted
 Root CA), presenting the Android app's device attestation. The attestation is
 SHA-256 hashes of a known app build (`pkg/maxclient/fingerprints.json`, from the
-PyMax project) combined with a per-connection seed, and the handshake presents
-the same app version and its build number. Without the matching build number
-MAX still accepts the SMS request (it returns a token) but never sends the code.
-When MAX stops accepting the embedded app versions, refresh that file from PyMax
-and rebuild; the newest version in it is what phone logins present. A login remembers its transport, so
-reconnects use the same one.
+[PyMax](https://github.com/MaxApiTeam/PyMax) project) combined with a per-connection
+seed, and the handshake presents the same app version and its build number. Without the
+matching build number MAX still accepts the SMS request (it returns a token) but never
+sends the code. A login remembers its transport, so reconnects use the same one.
+
+### App versions
+
+What the bridge tells MAX it is:
+
+| Login | Presents | Comes from |
+|---|---|---|
+| `login phone` | Android app **26.37.1** (build 6900) | the newest entry of `pkg/maxclient/fingerprints.json` |
+| `login qr`, `login token` | web client **26.11.11** | `network.connection.app_version` in the config |
+
+Last compared on 2027-01-01 with PyMax 2.5.1 (released 2026-12-27), the newest release:
+its newest Android version is the same, and the hashes of all eight embedded versions
+(26.33.1 to 26.37.1) match. PyMax presents 26.11.8 as its web version.
+
+When MAX stops accepting the Android version, refresh the file from PyMax's
+`src/pymax/_data/apk_fingerprints.json` (newest version first) and rebuild. The web version
+only has to be changed in the config. It is written there when the config is created, so a
+newer default doesn't reach an existing installation.
+
+### When something breaks
 
 If something stops working after a MAX update, set the log level to `trace`
 to see raw frames, and compare with the current web client or PyMax.
