@@ -10,6 +10,7 @@ package maxclient
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestIntUnmarshal(t *testing.T) {
@@ -104,5 +105,24 @@ func TestReactionEventNormalize(t *testing.T) {
 	evt.Normalize()
 	if evt.TotalCount != 2 || len(evt.Counters) != 1 || evt.Counters[0].Reaction != "👍" || evt.MessageID != 2 {
 		t.Fatalf("unexpected event: %+v", evt)
+	}
+}
+
+func TestQRExpiry(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	for _, tc := range []struct {
+		qr   QRCode
+		want time.Duration
+	}{
+		{QRCode{ExpiresAt: now.Add(45 * time.Second).UnixMilli(), TTL: 90_000}, 45 * time.Second},
+		{QRCode{TTL: 90_000}, 90 * time.Second},
+		{QRCode{TTL: 60}, time.Minute}, // not milliseconds
+		{QRCode{}, time.Minute},
+	} {
+		qr := tc.qr
+		qr.fillExpiry(now)
+		if got := qr.Expiry().Sub(now); got != tc.want {
+			t.Errorf("%+v: expires in %s, want %s", tc.qr, got, tc.want)
+		}
 	}
 }

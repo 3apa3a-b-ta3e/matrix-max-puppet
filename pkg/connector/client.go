@@ -73,18 +73,18 @@ type MaxClient struct {
 	// reactions contains the reactions that will be synced in a moment.
 	reactions reactionQueue
 
-	// recentEdits contains message IDs edited from Matrix, to ignore their echoes.
-	recentEdits sync.Map // int64 -> time.Time
+	// recentEdits contains the messages edited from Matrix, to ignore the echoes of that.
+	recentEdits sync.Map // networkid.MessageID -> time.Time
 }
 
 const editEchoWindow = time.Minute
 
-func (mc *MaxClient) markEditedFromMatrix(msgID int64) {
+func (mc *MaxClient) markEditedFromMatrix(msgID networkid.MessageID) {
 	mc.recentEdits.Store(msgID, time.Now())
 }
 
 // isEditEcho returns true if the edit was recently made from Matrix.
-func (mc *MaxClient) isEditEcho(msgID int64) bool {
+func (mc *MaxClient) isEditEcho(msgID networkid.MessageID) bool {
 	val, ok := mc.recentEdits.LoadAndDelete(msgID)
 	return ok && time.Since(val.(time.Time)) < editEchoWindow
 }
@@ -187,6 +187,7 @@ func (mc *MaxClient) Disconnect() {
 		mc.stop()
 		mc.stop = nil
 	}
+	done := mc.runDone
 	mc.stopLock.Unlock()
 	mc.clientLock.Lock()
 	if mc.client != nil {
@@ -195,15 +196,31 @@ func (mc *MaxClient) Disconnect() {
 	}
 	mc.clientLock.Unlock()
 	mc.loggedIn.Store(false)
+	// The loop may be saving the login, which the caller is often about to change or delete
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(disconnectTimeout):
+			mc.log.Warn().Msg("The connection to MAX is still busy, not waiting for it any longer")
+		}
+	}
 }
 
-func (mc *MaxClient) LogoutRemote(ctx context.Context) {
+// disconnectTimeout is how long Disconnect waits for what the connection is doing.
+const disconnectTimeout = 5 * time.Second
+
+// endSession logs out from MAX and disconnects.
+func (mc *MaxClient) endSession(ctx context.Context) {
 	if cli := mc.getClient(); cli != nil && mc.loggedIn.Load() {
 		if err := cli.Logout(ctx); err != nil {
 			mc.log.Warn().Err(err).Msg("Failed to log out from MAX")
 		}
 	}
 	mc.Disconnect()
+}
+
+func (mc *MaxClient) LogoutRemote(ctx context.Context) {
+	mc.endSession(ctx)
 	meta := mc.meta()
 	meta.Token = ""
 	meta.ChatsSync = 0
@@ -554,6 +571,20 @@ func (mc *MaxClient) makeSender(userID int64) bridgev2.EventSender {
 		sender.SenderLogin = mc.userLogin.ID
 	}
 	return sender
+}
+
+// messageSender returns who wrote a message. Posts in channels may not say that: these come from the
+// channel itself.
+func (mc *MaxClient) messageSender(msg *maxclient.Message, chat *maxclient.Chat) bridgev2.EventSender {
+	switch {
+	case msg.Sender != 0:
+		return mc.makeSender(int64(msg.Sender))
+	case chat != nil && chat.Type == maxclient.ChatTypeDialog:
+		return mc.makeSender(mc.dialogPeer(chat))
+	default:
+		// Earlier versions of the bridge showed such posts as the owner's, who then also edits them
+		return bridgev2.EventSender{Sender: makeChatUserID(int64(msg.ChatID)), ForceEditOrigSender: true}
+	}
 }
 
 func (mc *MaxClient) cacheChat(chat *maxclient.Chat) {

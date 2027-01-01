@@ -302,12 +302,15 @@ func (c *Client) readLoop() {
 			err = json.Unmarshal(data, &frame)
 		} else {
 			var decoded *Frame
-			if decoded, err = decodeFrame(data); err == nil {
+			if decoded, err = decodeFrame(data); decoded != nil {
 				frame = *decoded
 			}
 		}
 		if err != nil {
-			c.log.Warn().Err(err).Msg("Failed to decode frame")
+			c.log.Warn().Err(err).Int("cmd", int(frame.Cmd)).Int("opcode", int(frame.Opcode)).
+				Int("size", len(data)).Msg("Failed to decode frame")
+			frame.err = err
+			c.answerPending(&frame)
 			continue
 		}
 		if c.log.GetLevel() <= zerolog.TraceLevel {
@@ -318,17 +321,8 @@ func (c *Client) readLoop() {
 				RawJSON("payload", payloadForLog(frame.Opcode, frame.Payload)).
 				Msg("Received frame")
 		}
-		if frame.Cmd == CmdResponse || frame.Cmd == CmdError {
-			c.pendingLock.Lock()
-			ch, ok := c.pending[frame.Seq]
-			if ok {
-				delete(c.pending, frame.Seq)
-			}
-			c.pendingLock.Unlock()
-			if ok {
-				ch <- &frame
-				continue
-			}
+		if c.answerPending(&frame) {
+			continue
 		}
 		if frame.Opcode == OpNotifAttach {
 			c.resolveAttachWaiter(frame.Payload)
@@ -337,6 +331,21 @@ func (c *Client) readLoop() {
 			c.handler(&frame)
 		}
 	}
+}
+
+// answerPending gives a response to the request that waits for it. It returns false if there's none.
+func (c *Client) answerPending(frame *Frame) bool {
+	if frame.Cmd != CmdResponse && frame.Cmd != CmdError {
+		return false
+	}
+	c.pendingLock.Lock()
+	ch, ok := c.pending[frame.Seq]
+	delete(c.pending, frame.Seq)
+	c.pendingLock.Unlock()
+	if ok {
+		ch <- frame
+	}
+	return ok
 }
 
 func (c *Client) pingLoop() {
@@ -438,6 +447,9 @@ func (c *Client) roundtrip(ctx context.Context, tr transport, opcode Opcode, msg
 	case resp, ok := <-ch:
 		if !ok || resp == nil {
 			return nil, ErrClosed
+		}
+		if resp.err != nil {
+			return nil, fmt.Errorf("failed to decode the response to opcode %d: %w", opcode, resp.err)
 		}
 		if resp.Cmd == CmdError {
 			apiErr := &Error{Opcode: opcode}

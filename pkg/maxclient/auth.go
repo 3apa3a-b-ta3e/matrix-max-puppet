@@ -122,9 +122,9 @@ type AuthResult struct {
 	RegisterToken string
 }
 
-func (raw *authResultRaw) toResult() (*AuthResult, error) {
+func (raw *authResultRaw) toResult(opcode Opcode) (*AuthResult, error) {
 	if raw.Error != "" {
-		return nil, fmt.Errorf("authentication error: %s", raw.Error)
+		return nil, &Error{Opcode: opcode, Code: raw.Error}
 	}
 	res := &AuthResult{}
 	if raw.TokenAttrs.Login != nil {
@@ -154,7 +154,7 @@ func (c *Client) CheckCode(ctx context.Context, authToken, code string) (*AuthRe
 	if err != nil {
 		return nil, err
 	}
-	return raw.toResult()
+	return raw.toResult(OpAuth)
 }
 
 // CheckPassword submits the two-factor password.
@@ -167,7 +167,7 @@ func (c *Client) CheckPassword(ctx context.Context, trackID, password string) (*
 	if err != nil {
 		return nil, err
 	}
-	return raw.toResult()
+	return raw.toResult(OpAuthLoginCheckPassword)
 }
 
 // QRCode is a pending QR login.
@@ -186,11 +186,24 @@ func (qr *QRCode) Interval() time.Duration {
 	return time.Duration(qr.PollingInterval) * time.Millisecond
 }
 
+// defaultQRLifetime is how long a QR code is shown if MAX doesn't say how long it's valid.
+const defaultQRLifetime = time.Minute
+
+// Expiry returns until when the code can be scanned.
 func (qr *QRCode) Expiry() time.Time {
-	if qr.ExpiresAt <= 0 {
-		return time.Now().Add(time.Minute)
-	}
 	return time.UnixMilli(qr.ExpiresAt)
+}
+
+// fillExpiry sets ExpiresAt if MAX didn't.
+func (qr *QRCode) fillExpiry(now time.Time) {
+	if qr.ExpiresAt > 0 {
+		return
+	}
+	lifetime := time.Duration(qr.TTL) * time.Millisecond // like the other times
+	if lifetime < 10*time.Second {
+		lifetime = defaultQRLifetime
+	}
+	qr.ExpiresAt = now.Add(lifetime).UnixMilli()
 }
 
 // RequestQR requests a QR code that can be scanned with the MAX mobile app.
@@ -202,6 +215,7 @@ func (c *Client) RequestQR(ctx context.Context) (*QRCode, error) {
 	if qr.Link == "" || qr.TrackID == "" {
 		return nil, fmt.Errorf("server didn't return a QR link")
 	}
+	qr.fillExpiry(time.Now())
 	return &qr, nil
 }
 
@@ -225,7 +239,7 @@ func (c *Client) LoginByQR(ctx context.Context, trackID string) (*AuthResult, er
 	if err := c.RequestInto(ctx, OpLoginByQR, map[string]any{"trackId": trackID}, &raw); err != nil {
 		return nil, err
 	}
-	return raw.toResult()
+	return raw.toResult(OpLoginByQR)
 }
 
 // SyncState holds the sync markers sent when logging in.
