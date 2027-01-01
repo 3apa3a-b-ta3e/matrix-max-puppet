@@ -286,6 +286,9 @@ seed, and the handshake presents the same app version and its build number. With
 matching build number MAX still accepts the SMS request (it returns a token) but never
 sends the code. A login remembers its transport, so reconnects use the same one.
 
+Some of MAX's file servers also have certificates from the Russian Trusted Root CA. The bridge accepts
+them for media from `oneme.ru` and `max.ru` only, never for other hosts or a proxy.
+
 ### App versions
 
 What the bridge tells MAX it is:

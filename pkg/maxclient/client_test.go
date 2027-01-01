@@ -236,7 +236,7 @@ func TestUploadFileWaitsForAttachNotification(t *testing.T) {
 
 	cli = newTestClient(t, wsSrv)
 	// The fake WS server builds the upload URL from its own host, so redirect uploads.
-	cli.http.Transport = rewriteTransport{target: uploadSrv.URL}
+	cli.media.Transport = rewriteTransport{target: uploadSrv.URL}
 	go func() {
 		<-uploaded
 		time.Sleep(50 * time.Millisecond)

@@ -30,5 +30,6 @@ the database any more, so make a backup first.
 - Messages from different chats with the same ID were mixed up.
 - Events of a chat could be handled in the wrong order, and many reactions caused as many requests.
 - Edits fetched and sent the same media again.
+- Files on MAX's servers with Russian certificates couldn't be downloaded.
 - Data from MAX could make the bridge use any amount of memory; now there are limits.
 - Tokens, phone numbers and passwords could get into the log.

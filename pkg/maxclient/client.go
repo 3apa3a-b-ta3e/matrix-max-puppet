@@ -146,6 +146,8 @@ type Client struct {
 	cfg  Config
 	log  zerolog.Logger
 	http *http.Client
+	// media is for uploads and downloads, which partly go to hosts with Russian certificates.
+	media *http.Client
 
 	// proxy is the parsed cfg.Proxy. If that can't be parsed, proxyErr is set and
 	// nothing connects: going around the proxy could give away the server's address.
@@ -190,6 +192,7 @@ func New(cfg Config, log zerolog.Logger) *Client {
 		cfg:           cfg,
 		log:           log,
 		http:          &http.Client{Transport: transport, Timeout: 15 * time.Minute},
+		media:         &http.Client{Transport: newMediaTransport(transport, proxyURL), Timeout: 15 * time.Minute},
 		proxy:         proxyURL,
 		proxyErr:      proxyErr,
 		pending:       make(map[int64]chan *Frame),
